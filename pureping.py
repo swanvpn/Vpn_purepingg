@@ -1,4 +1,5 @@
 import asyncio
+import signal
 import html
 import io
 import json
@@ -18,12 +19,16 @@ from datetime import date, datetime, timedelta, timezone
 from urllib.parse import quote, urljoin, urlsplit
 
 import jdatetime
-from aiohttp import ClientSession, ClientTimeout, web
+from aiohttp import ClientSession, ClientTimeout, TCPConnector, web
+from aiohttp.abc import AbstractResolver
+from aiohttp.resolver import DefaultResolver
 
 from sqlalchemy import (
     BigInteger,
     Boolean,
     Column,
+    Float,
+    case,
     Integer,
     String,
     Text,
@@ -41,8 +46,8 @@ from aiogram import BaseMiddleware, Bot, Dispatcher, F, types
 from aiogram.dispatcher.event.bases import SkipHandler
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
-from aiogram.filters import BaseFilter, Command, CommandObject
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError, TelegramRetryAfter
+from aiogram.filters import BaseFilter, Command, CommandObject, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -122,6 +127,110 @@ def measure_db_latency(rounds=5):
             conn.execute(text("SELECT 1"))
         return (time.perf_counter() - t0) * 1000 / rounds
 
+class DurableMemoryStorage(MemoryStorage):
+    """MemoryStorage که stateهای مرحلهٔ پرداخت/رسید را در دیتابیس هم نگه می‌دارد.
+
+    با ری‌استارت یا دیپلوی، کاربری که وسط خرید است state و اطلاعات سفارشش را از دست نمی‌دهد
+    و می‌تواند همان رسید را بفرستد. فقط stateهای گروه PaymentState ذخیره می‌شوند.
+    """
+
+    PERSIST_PREFIXES = ("PaymentState:",)
+    TTL = float(os.environ.get("FSM_TTL_HOURS", "12")) * 3600
+
+    def __init__(self):
+        super().__init__()
+        self._checked: set = set()
+        self._persisted: set = set()
+        self._rlock = asyncio.Lock()
+
+    @staticmethod
+    def _k(key):
+        return f"{key.bot_id}:{key.chat_id}:{key.user_id}:{getattr(key, 'thread_id', None)}:{key.destiny}"
+
+    @staticmethod
+    def _db_save(k, state, data):
+        with SessionLocal() as s:
+            s.merge(FsmSnapshot(key=k, state=state, data=data, updated_at=time.time()))
+            s.commit()
+
+    @staticmethod
+    def _db_delete(k):
+        with SessionLocal() as s:
+            s.query(FsmSnapshot).filter(FsmSnapshot.key == k).delete()
+            s.commit()
+
+    @staticmethod
+    def _db_load(k):
+        with SessionLocal() as s:
+            row = s.get(FsmSnapshot, k)
+            return (row.state, row.data, row.updated_at) if row else None
+
+    async def _restore(self, key):
+        try:
+            k = self._k(key)
+            if k in self._checked:
+                return
+            async with self._rlock:
+                if k in self._checked:
+                    return
+                rec = self.storage.get(key)
+                if rec is not None and getattr(rec, "state", None):
+                    self._checked.add(k)
+                    return
+                row = await asyncio.to_thread(self._db_load, k)
+                if len(self._checked) > 50000:
+                    self._checked.clear()
+                self._checked.add(k)
+                if not row:
+                    return
+                state, data, ts = row
+                if time.time() - (ts or 0) > self.TTL:
+                    await asyncio.to_thread(self._db_delete, k)
+                    return
+                rec = self.storage[key]
+                rec.state = state
+                rec.data = json.loads(data or "{}")
+                self._persisted.add(k)
+                logging.info("FSM restored from DB: user=%s state=%s", key.user_id, state)
+        except Exception as e:  # noqa: BLE001
+            logging.warning("FSM restore failed: %s", e)
+
+    async def _sync(self, key):
+        try:
+            k = self._k(key)
+            rec = self.storage.get(key)
+            state = getattr(rec, "state", None) if rec is not None else None
+            if state and state.startswith(self.PERSIST_PREFIXES):
+                data = json.dumps(getattr(rec, "data", {}) or {}, ensure_ascii=False, default=str)
+                self._persisted.add(k)
+                self._checked.add(k)
+                await asyncio.to_thread(self._db_save, k, state, data)
+            elif k in self._persisted or k not in self._checked:
+                self._persisted.discard(k)
+                self._checked.add(k)
+                await asyncio.to_thread(self._db_delete, k)
+        except Exception as e:  # noqa: BLE001
+            logging.warning("FSM persist failed: %s", e)
+
+    async def get_state(self, key):
+        await self._restore(key)
+        return await super().get_state(key)
+
+    async def get_data(self, key):
+        await self._restore(key)
+        return await super().get_data(key)
+
+    async def set_state(self, key, state=None):
+        await self._restore(key)
+        await super().set_state(key, state)
+        await self._sync(key)
+
+    async def set_data(self, key, data):
+        await self._restore(key)
+        await super().set_data(key, data)
+        await self._sync(key)
+
+
 def _make_storage():
     url = os.environ.get("REDIS_URL", "").strip()
     if url:
@@ -129,8 +238,8 @@ def _make_storage():
             from aiogram.fsm.storage.redis import RedisStorage
             return RedisStorage.from_url(url)
         except Exception as e:  # noqa: BLE001
-            logging.error("RedisStorage فعال نشد (پکیج redis نصب نیست؟)، MemoryStorage استفاده می‌شود: %s", e)
-    return MemoryStorage()
+            logging.error("RedisStorage فعال نشد (پکیج redis نصب نیست؟)، از ذخیرهٔ دیتابیسی استفاده می‌شود: %s", e)
+    return DurableMemoryStorage()
 
 
 dp = Dispatcher(storage=_make_storage())
@@ -173,11 +282,12 @@ def user_lock(user_id):
 BTN_BUY = "🛒 خرید سرویس"
 BTN_MY = "📦 سرویس‌های من"
 BTN_TARIFFS = "📈 تعرفه سرویس‌ها"
-BTN_WALLET = "💳 شارژ کیف پول"
+BTN_WALLET = "💳 کیف پول"
+BTN_WALLET_LEGACY = "💳 شارژ کیف پول"  # نام قبلی دکمه؛ برای کیبوردهای قدیمی کاربران همچنان شناخته می‌شود
 BTN_ACCOUNT = "👤 حساب کاربری"
 BTN_SUPPORT = "🎧 پشتیبانی"
 BTN_HOME = "🏠 صفحه اصلی"
-MENU_TEXTS = {BTN_BUY, BTN_MY, BTN_TARIFFS, BTN_WALLET, BTN_ACCOUNT, BTN_SUPPORT, BTN_HOME}
+MENU_TEXTS = {BTN_BUY, BTN_MY, BTN_TARIFFS, BTN_WALLET, BTN_WALLET_LEGACY, BTN_ACCOUNT, BTN_SUPPORT, BTN_HOME}
 
 CATEGORY_LABELS = {"economic": "اقتصادی", "vip": "VIP", "gaming": "گیمینگ"}
 MAX_DISCOUNT = 90
@@ -210,6 +320,45 @@ class User(Base):
     blocked = Column(Boolean, default=False)
     last_seen_iso = Column(String)  # آخرین بازدید (YYYY-MM-DDTHH:MM) برای پیام «خوش برگشتی»
     active_hour = Column(Integer)  # ساعت معمول فعالیت کاربر (۰ تا ۲۳) برای ارسال هوشمند
+    blocked_iso = Column(String)  # زمان آخرین بلاک‌کردن ربات توسط کاربر (YYYY-MM-DDTHH:MM)
+    left_channel = Column(Boolean, default=False)  # کانال تعریف‌شده را ترک کرده/عضو نیست
+    left_channel_iso = Column(String)  # زمان تشخیص ترک کانال
+    joined_channel = Column(Boolean, default=False)  # حداقل یک‌بار عضو کانال بوده (تفکیک «رفت» از «هرگز عضو نشد»)
+
+
+class ChannelLeaver(Base):
+    """کسی که کانال را ترک کرده ولی هرگز ربات را استارت نکرده (فقط برای آمار؛ پیام‌دادن ممکن نیست)."""
+    __tablename__ = "channel_leavers"
+    user_id = Column(BigInteger, primary_key=True, autoincrement=False)
+    username = Column(String)
+    first_name = Column(String)
+    left_iso = Column(String)
+
+
+class ChannelJoin(Base):
+    """ثبت ورود به کانال (حتی اگر کاربر هرگز ربات را استارت نکرده باشد)."""
+    __tablename__ = "channel_joins"
+    user_id = Column(BigInteger, primary_key=True, autoincrement=False)
+    username = Column(String)
+    first_name = Column(String)
+    joined_iso = Column(String, index=True)  # آخرین زمان ورود (ایران)
+    invite_name = Column(String)  # نام لینک دعوتی که با آن وارد شد
+    invite_link = Column(String)
+    active = Column(Boolean, default=True)  # هنوز عضو است؟
+
+
+class CreditLot(Base):
+    """هر بار اعتبار رایگان (هدیه/کش‌بک...) یک «بسته» با تاریخ انقضا؛ خرج‌کردن از قدیمی‌ترین بسته کم می‌شود."""
+    __tablename__ = "credit_lots"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(BigInteger, index=True)
+    reason = Column(String)
+    ref = Column(String)
+    amount = Column(Integer)
+    remaining = Column(Integer, index=True)
+    created_iso = Column(String)
+    expires_iso = Column(String, index=True)
+    warned = Column(Boolean, default=False)
 
 
 class Service(Base):
@@ -253,6 +402,8 @@ class Request(Base):
     custom_days = Column(Integer)  # مدت پلن دلخواه (روز)
     pay_amount = Column(Integer)  # مبلغ دقیق واریزی (قیمت ± عدد تصادفی)
     after_buy = Column(Text)  # JSON سفارشِ در انتظار شارژ (مسیر «شارژ و خرید»)
+    reject_reason = Column(Text)  # دلیل رد که ادمین نوشته (خالی = بدون دلیل)
+    qty = Column(Integer, default=1)  # تعداد سفارش (پلن دلخواه)
 
 
 class KV(Base):
@@ -376,6 +527,15 @@ class ReceiptHash(Base):
     created_at = Column(String)
 
 
+class FsmSnapshot(Base):
+    """نسخهٔ پایدار stateهای مرحلهٔ پرداخت؛ برای جان‌سالم‌به‌در‌بردن از ری‌استارت/دیپلوی."""
+    __tablename__ = "fsm_snapshots"
+    key = Column(String, primary_key=True)
+    state = Column(String)
+    data = Column(Text)
+    updated_at = Column(Float)
+
+
 class ScheduledBroadcast(Base):
     __tablename__ = "scheduled_broadcasts"
     id = Column(Integer, primary_key=True, autoincrement=True)
@@ -492,7 +652,13 @@ DEFAULTS = {
     "min_charge": "50000",
     "referral_on": "1",
     "referral_reward": "20000",
+    "referral_min_purchase": "50000",
+    "ref_invite_text": '👋 سلام به رفقای جدیدمون! خیلی خوش اومدید 🤍\n\n🟢 وضعیت سرورها: تو اوج پایداری (Stable) و با نهایت سرعت در خدمت شماست! ⚡️\n\n💎 چرا قراره از این سرویس لذت ببرید؟\n\n🤖 دسترسی آزاد به دنیای هوش مصنوعی:\nبدون قطعی و با سرعت بالا با ChatGPT, Claude و Gemini کار کنید.\n\n📌 آی\u200cپی کاملاً ثابت و اختصاصی:\n✔️ دیگه نگران لاک شدن اپل\u200cآیدیتون نباشید.\n✔️ اینستاگرام اصلاً شما رو محدود نمیکنه (چون آی\u200cپیتون ثابته و ربات شناخته نمیشید).\n✔️ یه انتخاب بی\u200cنظیر و فوق\u200cامن برای ترید و گیم.\n\n🤝 از همه مهم\u200cتر؛ ما همیشه کنارتونیم!\nبرای ما شما فقط یک "مشتری" نیستید، شما رفیق ما هستید. ❤️\nتیم پشتیبانی ما کمتر از ۱ ساعت پاسخگوی تک\u200cتک سوالات و مشکلات شماست؛ چون آرامش، وقت و رضایت شما برای ما از هر چیزی باارزش\u200cتره.\n\n💡 یه راز کوچیک درباره کیفیت ما:\nسرویس\u200cهای ما روی بستر "تانلینگ اختصاصی" پیاده شدن تا بالاترین سطح امنیت رو داشته باشید. پس لطفاً پایداری و سرعتش رو با سرویس\u200cهای معمولی و مستقیم (Direct) مقایسه نکنید! 🫶🏻\n\n🚀 برای خرید و دریافت آنی، همین الان روی لینک زیر کلیک کن رفیق:\n{link}',
     "reminder_days": "3",
+    "autodel_on": "0",
+    "autodel_days": "3",
+    "autodel_text": "🗑 سرویس «{name}» چون تمدید نشد حذف شد.\nبرای خرید مجدد از منوی «🛒 خرید سرویس» اقدام کنید.",
+    "drop_alert_min": "2",
     "report_on": "1",
     "report_excluded": "",
     "backup_on": "1",
@@ -507,10 +673,12 @@ DEFAULTS = {
     "admin_remind_minutes": "30",
     "trial_on": "0",
     "trial_days": "1",
+    "trial_need_channel": "1",
     "custom_on": "1",
     "custom_price_per_gb": "22000",
     "custom_base_days": "30",
-    "custom_min_gb": "1",
+    "custom_min_gb": "5",
+    "custom_max_qty": "10",
     "custom_max_gb": "1000",
     "custom_min_days": "1",
     "custom_max_days": "365",
@@ -524,6 +692,12 @@ DEFAULTS = {
     "club_earn_per": "10000",
     "club_point_value": "500",
     "club_min_redeem": "20",
+    "club_instant_cash": "1",
+    "club_cashback_max": "50000",
+    "club_skip_wallet": "0",
+    "club_extra_bronze": "0",
+    "club_extra_silver": "10",
+    "club_extra_gold": "20",
     "bonus_on": "0",
     "bonus_tiers": "500000:5,1000000:8,2000000:10",
     # --- دعوت پله‌ای ---
@@ -533,24 +707,40 @@ DEFAULTS = {
     "force_join_on": "0",
     "force_join_channel": "",
     "force_join_text": "🔒 برای استفاده از ربات ابتدا در کانال ما عضو شوید، سپس دکمه «✅ عضو شدم» را بزنید.",
+    "leave_msg_on": "0",
+    "leave_msg_text": "👋 متوجه شدیم کانال ما را ترک کرده‌اید. اگر نظر یا مشکلی دارید بگویید؛ و برای اطلاع از تخفیف‌ها و اطلاعیه‌ها دوباره به کانال برگردید 🌹",
+    "leave_msg_btn": "📢 بازگشت به کانال",
     # --- بکاپ، گزارش، نگهداری، خطا ---
     "backup_channel": "",
+    "backup_channel2": "",
+    "backup_event_on": "1",
+    "backup_event_min": "30",
+    "backup_keep": "30",
+    "railway_daily_on": "0",
+    "shop_steps_on": "1",
+    "bars_on": "1",
+    "summary_on": "1",
     "weekly_report_on": "1",
     "cleanup_on": "1",
     "log_keep_days": "90",
     "err_report_on": "1",
     # --- امنیت ---
     "twostep_on": "1",
+    "admin_grouped_panel": "1",
     # --- فروشگاه: پرفروش و راهنمای انتخاب ---
     "bestseller_on": "1",
     "bestseller_min": "3",
     "bestseller_label": "⭐ پرفروش",
     "pick_on": "1",
+    "shop_wallet_btn": "1",
     # --- مصرف از ساب‌لینک ---
     "usage_on": "1",
     "usage_alerts_on": "1",
     "usage_warn_percent": "80",
+    "idle_on": "1",
+    "idle_hours": "24",
     "usage_sync_expiry_on": "1",
+    "expiry_hold_days": "7",
     "usage_admin_report_on": "1",
     "usage_group_on": "1",
     "usage_group_min": "3",
@@ -569,6 +759,14 @@ DEFAULTS = {
     "t_charge_ok": "🎉 تبریک!\n\nمبلغ {amount} تومان با موفقیت به کیف پولت اضافه شد.",
     "t_renew_ok": "✅ سرویس {plan} با موفقیت تمدید شد.\n📅 تاریخ پایان جدید: {end}",
     "t_rejected": "⚠️ متأسفانه پرداخت/درخواستت توسط ادمین تایید نشد.",
+    "t_shop_step1": "🛒 خرید سرویس | مرحله ۱ از ۴\nاول نوع پنل مورد نظرت رو انتخاب کن 👇",
+    "t_shop_step2": "🛒 خرید سرویس | مرحله ۲ از ۴\nحجم و مدت مورد نظرت رو انتخاب کن 👇",
+    "t_shop_cat": "🛒 خرید سرویس | مرحله ۱ از ۳\nیه دسته انتخاب کن، بعدش پلن مورد نظرت رو بزن 👇",
+    "t_wg_ready": '🎉 سفارشت تایید و آماده شد!\n\n📦 سرویس: {plan}\n📅 تاریخ شروع: {start}\n📅 تاریخ پایان: {end} ({days} روزه)\n\n📁 {config}\n\nفایل\u200cهای وایرگارد در پیام\u200cهای بعدی برات ارسال می\u200cشن. هر فایل یک کانفیگ جداست.\nآموزش وارد کردن فایل\u200cها توی برنامه WireGuard رو پایین انتخاب کن 👇',
+    "guide_wg_android": '🤖 آموزش اتصال وایرگارد در اندروید\n\n1️⃣ برنامه WireGuard را از Google Play نصب کنید.\n2️⃣ فایل\u200cهای .conf که ربات فرستاده را از تلگرام دانلود (ذخیره) کنید.\n3️⃣ برنامه WireGuard را باز کنید و روی ➕ بزنید.\n4️⃣ گزینه «Import from file or archive» را بزنید و فایل .conf را از پوشه Download انتخاب کنید (برای هر فایل تکرار کنید).\n5️⃣ یکی از تونل\u200cها را با کلید کنار آن روشن کنید و تأیید اتصال VPN را بزنید.\n\n⚠️ هر فایل یک کانفیگ جداست؛ هم\u200cزمان فقط یکی را روشن کنید. اگر یکی کند بود، فایل بعدی را امتحان کنید.',
+    "guide_wg_ios": '🍏 آموزش اتصال وایرگارد در آیفون\n\n1️⃣ برنامه WireGuard را از App Store نصب کنید.\n2️⃣ فایل .conf را در تلگرام باز کنید، دکمه اشتراک\u200cگذاری (Share) را بزنید و گزینه «WireGuard» (یا Copy to WireGuard) را انتخاب کنید. اگر نبود، اول «Save to Files» بزنید.\n3️⃣ داخل برنامه، ➕ ← «Create from file or archive» و فایل را انتخاب کنید.\n4️⃣ روی Allow بزنید تا VPN اضافه شود.\n5️⃣ کلید کنار تونل را روشن کنید.\n\n⚠️ هر فایل یک کانفیگ جداست؛ هم\u200cزمان فقط یکی را روشن کنید.',
+    "guide_wg_windows": '🪟 آموزش اتصال وایرگارد در ویندوز\n\n1️⃣ برنامه WireGuard را از wireguard.com/install دانلود و نصب کنید.\n2️⃣ فایل\u200cهای .conf را از تلگرام دانلود کنید.\n3️⃣ برنامه را باز کنید، «Import tunnel(s) from file» (یا Add Tunnel) را بزنید و فایل\u200cها را انتخاب کنید (می\u200cتوانید همه را یکجا انتخاب کنید).\n4️⃣ یک تونل را انتخاب و روی Activate بزنید.\n\n⚠️ هم\u200cزمان فقط یک تونل فعال باشد.',
+    "guide_wg_mac": '🖥 آموزش اتصال وایرگارد در مک\n\n1️⃣ برنامه WireGuard را از App Store نصب کنید.\n2️⃣ فایل\u200cهای .conf را از تلگرام دانلود کنید.\n3️⃣ برنامه را باز کنید (آیکون در نوار بالا)، «Import tunnel(s) from file» را بزنید و فایل\u200cها را انتخاب کنید.\n4️⃣ تأیید افزودن VPN را بزنید، سپس Activate کنید.\n\n⚠️ هم\u200cزمان فقط یک تونل فعال باشد.',
     "t_config_ready": "🎉 سفارشت تایید و آماده شد!\n\n📦 سرویس: {plan}\n📅 تاریخ شروع: {start}\n📅 تاریخ پایان: {end} ({days} روزه)\n\n📋 جزئیات/کانفیگ:\n\n{config}\n\nلطفاً ساب‌لینکت رو طبق آموزش داخل کانال وارد برنامه V2Box کن.\nمرسی که با ما هستی 🙏",
 }
 
@@ -616,8 +814,14 @@ SETTINGS = {
     "faq_text": dict(page="support", type="text", label="متن سوالات متداول"),
     "referral_on": dict(page="ref", type="toggle", label="سیستم دعوت دوستان"),
     "referral_reward": dict(page="ref", type="num", label="پاداش دعوت (تومان)", min=0, max=100000000),
+    "ref_invite_text": dict(page="ref", type="text", label="متن آمادهٔ دعوت برای فوروارد به دوستان ({link} = لینک اختصاصی کاربر)"),
+    "referral_min_purchase": dict(page="ref", type="num", label="حداقل مبلغ اولین خرید برای پاداش دعوت (تومان؛ ۰ = بدون حداقل)", min=0, max=100000000),
     "reminder_days": dict(page="auto", type="num", label="یادآوری تمدید (روز مانده)", min=1, max=30),
     "report_on": dict(page="auto", type="toggle", label="گزارش روزانه برای ادمین"),
+    "autodel_on": dict(page="auto", type="toggle", label="🗑 حذف خودکار سرویس منقضی/تمام‌شده‌ی تمدیدنشده"),
+    "autodel_days": dict(page="auto", type="num", label="حذف بعد از چند روز از انقضا/اتمام حجم", min=1, max=30),
+    "autodel_text": dict(page="auto", type="text", label="متن پیام حذف خودکار برای کاربر ({name} = نام سرویس)"),
+    "drop_alert_min": dict(page="auto", type="num", label="هشدار کاهش کانفیگ: حداقل مورد «بدون توضیح»", min=1, max=200),
     "backup_on": dict(page="backup", type="toggle", label="بکاپ شبانه خودکار"),
     "pending_text": dict(page="deliv", type="text", label="پیام «در حال آماده‌سازی» بعد از ثبت سفارش (زمان تخمینی)"),
     "connect_guide": dict(page="deliv", type="text", label="متن آموزش اتصال"),
@@ -627,6 +831,7 @@ SETTINGS = {
     "admin_remind_minutes": dict(page="deliv", type="num", label="یادآوری بعد از (دقیقه)", min=5, max=1440),
     "trial_on": dict(page="trial", type="toggle", label="سرویس تست رایگان"),
     "trial_days": dict(page="trial", type="num", label="مدت سرویس تست (روز)", min=1, max=30),
+    "trial_need_channel": dict(page="trial", type="toggle", label="📢 سرویس تست فقط بعد از عضویت در کانال (اگر کانال عضویت اجباری تنظیم شده)"),
     "custom_on": dict(page="custom", type="toggle", label="پلن دلخواه (حجم و روز)"),
     "custom_price_per_gb": dict(page="custom", type="num", label="قیمت هر گیگ (تومان)", min=0, max=100000000),
     "custom_base_days": dict(page="custom", type="num", label="قیمت گیگ برای چند روز است؟ (۰ = مستقل از روز)", min=0, max=365),
@@ -634,6 +839,7 @@ SETTINGS = {
     "custom_max_gb": dict(page="custom", type="num", label="حداکثر حجم (گیگ)", min=1, max=10000),
     "custom_min_days": dict(page="custom", type="num", label="حداقل روز", min=1, max=3650),
     "custom_max_days": dict(page="custom", type="num", label="حداکثر روز", min=1, max=3650),
+    "custom_max_qty": dict(page="custom", type="num", label="حداکثر تعداد سفارش در هر خرید", min=1, max=100),
     # --- مبلغ تصادفی پرداخت ---
     "payrand_on": dict(page="payrand", type="toggle", label="مبلغ تصادفی انتهای پرداخت کارت‌به‌کارت"),
     "payrand_min": dict(page="payrand", type="num", label="حداقل عدد تصادفی (تومان)", min=1, max=100000),
@@ -644,6 +850,12 @@ SETTINGS = {
     "club_earn_per": dict(page="club", type="num", label="هر چند تومان خرید = ۱ امتیاز", min=1000, max=100000000),
     "club_point_value": dict(page="club", type="num", label="ارزش هر امتیاز (تومان اعتبار)", min=0, max=1000000),
     "club_min_redeem": dict(page="club", type="num", label="حداقل امتیاز برای تبدیل به اعتبار", min=1, max=1000000),
+    "club_instant_cash": dict(page="club", type="toggle", label="⚡️ تبدیل فوری امتیاز به اعتبار نقدی بعد از هر خرید (کش‌بک خودکار)"),
+    "club_cashback_max": dict(page="club", type="num", label="سقف کش‌بک هر خرید (تومان؛ ۰ = بدون سقف)", min=0, max=100000000),
+    "club_skip_wallet": dict(page="club", type="toggle", label="خرید با کیف پول کش‌بک/امتیاز نداشته باشد (جلوگیری از دور کش‌بک)"),
+    "club_extra_bronze": dict(page="club", type="num", label="🥉 کش‌بک اضافه برای سطح برنزی (درصد)", min=0, max=300),
+    "club_extra_silver": dict(page="club", type="num", label="🥈 کش‌بک اضافه برای سطح نقره‌ای (درصد)", min=0, max=300),
+    "club_extra_gold": dict(page="club", type="num", label="🥇 کش‌بک اضافه برای سطح طلایی (درصد)", min=0, max=300),
     "bonus_on": dict(page="club", type="toggle", label="پاداش شارژ کیف پول"),
     "bonus_tiers": dict(page="club", type="text", label="پله‌های پاداش شارژ (مبلغ:درصد، مثل 500000:5,1000000:8)"),
     # --- دعوت پله‌ای ---
@@ -653,24 +865,40 @@ SETTINGS = {
     "force_join_on": dict(page="join", type="toggle", label="عضویت اجباری در کانال"),
     "force_join_channel": dict(page="join", type="text", label="کانال (@username یا آیدی عددی -100...؛ ربات باید ادمین کانال باشد)"),
     "force_join_text": dict(page="join", type="text", label="متن درخواست عضویت"),
+    "leave_msg_on": dict(page="join", type="toggle", label="ارسال خودکار پیام به کسی که کانال را ترک می‌کند"),
+    "leave_msg_text": dict(page="join", type="text", label="متن پیام برای ترک‌کنندگان کانال"),
+    "leave_msg_btn": dict(page="join", type="text", label="متن دکمهٔ بازگشت به کانال (خالی = بدون دکمه)"),
     # --- بکاپ، گزارش، نگهداری، خطا ---
     "backup_channel": dict(page="backup", type="text", label="کانال بکاپ (@username، -100... یا یک پیام فورواردشده از کانال خصوصی؛ ربات باید ادمین باشد)"),
+    "backup_channel2": dict(page="backup", type="text", label="کانال دوم بکاپ (اختیاری؛ همان قالب کانال بکاپ)"),
+    "backup_event_on": dict(page="backup", type="toggle", label="بکاپ رویدادی هوشمند (بعد از تغییرات مهم، سبک، به کانال)"),
+    "backup_event_min": dict(page="backup", type="num", label="حداقل فاصلهٔ بکاپ‌های رویدادی (دقیقه)", min=5, max=720),
+    "backup_keep": dict(page="backup", type="num", label="تعداد بکاپ نگهداری‌شده در کانال (برای هر نوع؛ قدیمی‌ترها پاک می‌شوند)", min=5, max=200),
+    "railway_daily_on": dict(page="railway", type="toggle", label="گزارش روزانهٔ مصرف و اعتبار Railway (نیاز به RAILWAY_API_TOKEN)"),
     "weekly_report_on": dict(page="auto", type="toggle", label="گزارش هفتگی خودکار (شنبه‌ها)"),
     "cleanup_on": dict(page="backup", type="toggle", label="پاکسازی خودکار آمار و لاگ قدیمی"),
     "log_keep_days": dict(page="backup", type="num", label="نگهداری لاگ و تیکت بسته (روز)", min=7, max=3650),
     "err_report_on": dict(page="auto", type="toggle", label="ارسال خطای ربات به تلگرام ادمین"),
     # --- امنیت ---
     "twostep_on": dict(page="sec", type="toggle", label="تأیید دومرحله‌ای کارهای حساس (بازیابی بکاپ، حذف ادمین)"),
+    "admin_grouped_panel": dict(page="sec", type="toggle", label="🗂 پنل ادمین گروه‌بندی‌شده (خاموش = چیدمان قدیمی/سفارشی)"),
     # --- فروشگاه ---
+    "shop_steps_on": dict(page="shop", type="toggle", label="خرید مرحله‌ای: اول انتخاب نوع پنل (گیمینگ، VIP، اقتصادی...)، بعد حجم/پلن، بعد پرداخت"),
+    "bars_on": dict(page="usage", type="toggle", label="نوار پیشرفت رنگی برای حجم و زمان سرویس (🟩🟨🟥)"),
+    "summary_on": dict(page="shop", type="toggle", label="خلاصه‌ی حساب بالای منوی اصلی (موجودی، سرویس فعال، نزدیک‌ترین انقضا)"),
     "bestseller_on": dict(page="shop", type="toggle", label="برچسب روی پرفروش‌ترین پلن"),
     "bestseller_label": dict(page="shop", type="text", label="متن برچسب (مثلاً ⭐ پرفروش یا 👌 پیشنهاد ما)"),
     "bestseller_min": dict(page="shop", type="num", label="حداقل فروش برای نمایش برچسب", min=1, max=1000),
     "pick_on": dict(page="shop", type="toggle", label="دکمه «نمی‌دونم کدوم رو بخرم؟»"),
+    "shop_wallet_btn": dict(page="shop", type="toggle", label="دکمه «شارژ کیف پول» در صفحه خرید سرویس"),
     # --- مصرف از ساب‌لینک ---
     "usage_on": dict(page="usage", type="toggle", label="نمایش مصرف از ساب‌لینک"),
     "usage_alerts_on": dict(page="usage", type="toggle", label="هشدار خودکار حجم برای کاربر"),
     "usage_warn_percent": dict(page="usage", type="num", label="هشدار وقتی مصرف رسید به (٪)", min=50, max=99),
+    "idle_on": dict(page="usage", type="toggle", label="پیام دوستانه «همه‌چی اوکیه؟» به کاربری که مصرف نداشته"),
+    "idle_hours": dict(page="usage", type="num", label="بعد از چند ساعت بدون مصرف پیام بدم؟", min=6, max=240),
     "usage_sync_expiry_on": dict(page="usage", type="toggle", label="همگام‌سازی تاریخ انقضا با پنل"),
+    "expiry_hold_days": dict(page="usage", type="num", label="مهلت حفظ تمدید/تغییر دستی تا به‌روزشدن پنل (روز)", min=1, max=30),
     "usage_admin_report_on": dict(page="usage", type="toggle", label="گزارش لینک خراب/تموم‌شده به ادمین"),
     "usage_group_on": dict(page="usage", type="toggle", label="گروه‌بندی هشدار لینک‌های خراب بر اساس دامنه (قطعی سرور)"),
     "usage_group_min": dict(page="usage", type="num", label="حداقل تعداد لینک خراب یک دامنه برای هشدار گروهی", min=2, max=100),
@@ -689,6 +917,14 @@ SETTINGS = {
     "t_charge_ok": dict(page="texts", type="text", label="پیام تایید شارژ ({amount})"),
     "t_renew_ok": dict(page="texts", type="text", label="پیام تمدید موفق ({plan} {end})"),
     "t_rejected": dict(page="texts", type="text", label="پیام رد درخواست"),
+    "t_shop_step1": dict(page="texts", type="text", label="خرید: متن بالای مرحله ۱ (انتخاب نوع پنل)"),
+    "t_shop_step2": dict(page="texts", type="text", label="خرید: متن بالای مرحله ۲ (انتخاب حجم/پلن)"),
+    "t_shop_cat": dict(page="texts", type="text", label="خرید (بدون مرحله‌ای): متن بالای صفحه انتخاب دسته/پلن"),
+    "t_wg_ready": dict(page="texts", type="text", label="تحویل وایرگارد (فایلی) ({plan} {start} {end} {days} {config})"),
+    "guide_wg_android": dict(page="guide", type="text", label="آموزش وایرگارد (فایل) اندروید"),
+    "guide_wg_ios": dict(page="guide", type="text", label="آموزش وایرگارد (فایل) آیفون"),
+    "guide_wg_windows": dict(page="guide", type="text", label="آموزش وایرگارد (فایل) ویندوز"),
+    "guide_wg_mac": dict(page="guide", type="text", label="آموزش وایرگارد (فایل) مک"),
     "t_config_ready": dict(page="texts", type="text", label="پیام تحویل کانفیگ ({plan} {start} {end} {days} {config})"),
 }
 
@@ -700,6 +936,8 @@ SETTING_PAGES = {
     "support": "🎧 پشتیبانی و سوالات متداول",
     "ref": "🎁 دعوت دوستان",
     "auto": "🔔 یادآوری، گزارش و نظرسنجی",
+    "railway": "🚆 مصرف Railway",
+    "adminui": "🧭 چیدمان دکمه‌های پنل ادمین",
     "mon": "📡 مانیتور سرور و اعلان قطعی",
     "custom": "✨ پلن دلخواه (حجم و روز)",
     "deliv": "📦 تحویل سرویس، QR و تست رایگان",
@@ -792,22 +1030,30 @@ def kb_cols():
     return int(v) if v in ("1", "2", "3") else 3
 
 
-def build_reply_keyboard():
+BTN_ADMIN_KB = "⚙️ پنل مدیریت"
+
+
+def build_reply_keyboard(user_id=None):
     btns = []
     for k in kb_tokens():
         it = kb_find(k)
         if kb_visible(it):
-            btns.append(KeyboardButton(text=kb_label(it)))
+            btns.append(kb_btn(kb_label(it), kb_style_for(it["key"], _KB_STYLE_BY_KEY.get(it["key"], "primary"))))
     if not btns:
-        btns = [KeyboardButton(text=BTN_BUY)]
+        btns = [kb_btn(BTN_BUY, kb_style_for("buy", "success"))]
     cols = kb_cols()
     rows = [btns[i : i + cols] for i in range(0, len(btns), cols)]
+    if user_id is not None and is_main(user_id):
+        rows.append([kb_btn(BTN_ADMIN_KB, kb_style_for("admin", "primary"))])
+    ph = (get_setting("placeholder_text") or "").strip()[:60] if get_bool("placeholder_on") else ""
+    if ph:
+        return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True, input_field_placeholder=ph)
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
 
 def refresh_menu_texts():
     """MENU_TEXTS را درجا به‌روز می‌کند (فیلترهای FSM به همین set اشاره دارند)."""
-    texts = {BTN_TARIFFS}
+    texts = {BTN_TARIFFS, BTN_ADMIN_KB}
     for it in KB_ITEMS:
         texts.add(it["label"])
         texts.add(kb_label(it))
@@ -824,7 +1070,11 @@ class KbBtn(BaseFilter):
     async def __call__(self, event) -> bool:
         t = getattr(event, "text", None)
         it = kb_find(self.key)
-        return bool(t and it and (t == kb_label(it) or t == it["label"]))
+        if not (t and it):
+            return False
+        if t == kb_label(it) or t == it["label"]:
+            return True
+        return self.key == "wallet" and t == BTN_WALLET_LEGACY
 
 
 # ---------------------------------------------------------------------------
@@ -851,6 +1101,10 @@ def _migrate_columns():
             "blocked": "BOOLEAN DEFAULT FALSE",
             "last_seen_iso": "VARCHAR",
             "active_hour": "INTEGER",
+            "blocked_iso": "VARCHAR",
+            "left_channel": "BOOLEAN DEFAULT FALSE",
+            "left_channel_iso": "VARCHAR",
+            "joined_channel": "BOOLEAN DEFAULT FALSE",
         },
         "ratings": {
             "comment": "TEXT",
@@ -878,9 +1132,15 @@ def _migrate_columns():
             "custom_days": "INTEGER",
             "pay_amount": "INTEGER",
             "after_buy": "TEXT",
+            "reject_reason": "TEXT",
+            "qty": "INTEGER DEFAULT 1",
         },
         "ticket_messages": {
             "voice_id": "VARCHAR",
+        },
+        "channel_joins": {
+            "invite_name": "VARCHAR",
+            "invite_link": "VARCHAR",
         },
     }
     insp = inspect(engine)
@@ -950,6 +1210,29 @@ def cat_label(key, cmap=None, emoji=False):
     return f"{em} {label}".strip() if emoji else label
 
 
+WG_CATEGORY_KEY = "wireguard"
+WG_PLANS = [("10 گیگ", 250000), ("20 گیگ", 430000), ("50 گیگ", 950000)]
+
+
+def seed_wireguard_panel(s):
+    """یک‌بار: نوع پنل «وایرگارد» + سه پلن ۱۰/۲۰/۵۰ گیگ به خرید سرویس اضافه می‌شود.
+
+    با یک فلگ در دیتابیس فقط یک‌بار اجرا می‌شود؛ یعنی اگر ادمین بعداً قیمت‌ها را عوض کند،
+    پنل را غیرفعال یا حذف کند، با ری‌استارت ربات چیزی برنمی‌گردد.
+    """
+    if s.get(KV, "seed_wireguard_v1") is not None:
+        return
+    cat = s.query(Category).filter(Category.key == WG_CATEGORY_KEY).first()
+    if cat is None:
+        order = s.query(func.max(Category.sort_order)).filter(Category.sort_order < 9000).scalar() or 0
+        s.add(Category(key=WG_CATEGORY_KEY, label="وایرگارد", emoji="🛡", sort_order=order + 1, is_active=True))
+        s.flush()
+    if s.query(Service.id).filter(Service.category == WG_CATEGORY_KEY).first() is None:
+        s.add_all([Service(category=WG_CATEGORY_KEY, name=n, price=pr) for n, pr in WG_PLANS])
+    s.add(KV(key="seed_wireguard_v1", value="1"))
+    s.commit()
+
+
 def init_db():
     Base.metadata.create_all(engine)
     _migrate_columns()
@@ -958,6 +1241,7 @@ def init_db():
             s.add_all([Service(category=c, name=n, price=p) for c, n, p in DEFAULT_PLANS])
         s.flush()
         ensure_categories(s)
+        seed_wireguard_panel(s)
 
         for key, env in (("card_number", "CARD_NUMBER"), ("card_holder", "CARD_HOLDER")):
             if s.get(KV, key) is None:
@@ -989,10 +1273,13 @@ class PaymentState(StatesGroup):
     editing_setting = State()
     editing_card_pair = State()
     broadcast_time = State()
+    gift_all_amount = State()
+    gift_all_text = State()
     private_message = State()
     editing_note = State()
     searching_user = State()
     editing_plan_price = State()
+    rejecting_reason = State()
     editing_plan_name = State()
     adding_plan = State()
     creating_code = State()
@@ -1000,6 +1287,8 @@ class PaymentState(StatesGroup):
     ticket_waiting_text = State()
     ticket_staff_reply = State()
     restore_wait_file = State()
+    gh_wait_file = State()
+    host_wait_text = State()
     adding_category = State()
     renaming_category = State()
     editing_cat_emoji = State()
@@ -1024,6 +1313,8 @@ class PaymentState(StatesGroup):
     flash_hours_in = State()
     ub_rename = State()
     kb_rename = State()
+    sc_rename = State()
+    cfg_refund_amount = State()
 
 
 # ---------------------------------------------------------------------------
@@ -1066,8 +1357,8 @@ def jalali_join_text(joined_at, joined_iso, short=False):
             d = jalali_from_iso(joined_at)
             if d != "-":
                 return d if short else f"{d} (ساعت ثبت نشده)"
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as _err:  # noqa: BLE001
+        logging.debug("silenced error in jalali_join_text (line 1220): %s", _err)
     return "نامشخص"
 
 
@@ -1309,6 +1600,9 @@ def _discount_candidates(is_new, tier, ptype=None, cat=None):
     flash = flash_percent_now()
     if flash > 0 and dsc_applies("flash", ptype, cat):
         out.append(("flash", flash, "🔥 تخفیف زمان‌دار"))
+    hh = happy_percent_now()
+    if hh > 0 and dsc_applies("flash", ptype, cat):
+        out.append(("flash", hh, "⏰ ساعت تخفیف"))
     return out
 
 
@@ -1317,8 +1611,9 @@ def discount_breakdown(user_id, ptype=None, cat=None):
     with SessionLocal() as s:
         user = s.get(User, user_id)
         is_new = bool(user.is_new_user) if user else True
-        has_monthly = bool(user.has_monthly_discount) if user else False
-        month_count = (user.purchase_count_current_month or 0) if user else 0
+        _same_m = bool(user and user.last_purchase_month == jalali_today().strftime("%Y/%m"))  # #18: با تغییر ماه، سطح وفاداری صفر می‌شود
+        has_monthly = bool(user.has_monthly_discount) if (user and _same_m) else False
+        month_count = (user.purchase_count_current_month or 0) if (user and _same_m) else 0
     tier = tier_for_count(month_count) if (get_bool("loyalty_on") and has_monthly) else None
     parts = [(p, label) for _k, p, label in _discount_candidates(is_new, tier, ptype, cat)]
     total = min(sum(p for p, _ in parts), discount_cap())
@@ -1349,12 +1644,15 @@ def breakdown_text(total, parts, extra=None):
 # ---------------------------------------------------------------------------
 # کدهای تخفیف
 # ---------------------------------------------------------------------------
-def validate_code(session, code_str, user_id):
-    """(DiscountCode | None, پیام خطا)"""
+def validate_code(session, code_str, user_id, lock=False):
+    """(DiscountCode | None, پیام خطا). با lock=True ردیف کد قفل می‌شود (برای مصرف واقعی)."""
     code_str = (code_str or "").strip().upper()
     if not code_str:
         return None, "کد وارد نشده است."
-    dc = session.query(DiscountCode).filter(DiscountCode.code == code_str).first()
+    q = session.query(DiscountCode).filter(DiscountCode.code == code_str)
+    if lock:
+        q = q.with_for_update()
+    dc = q.first()
     if dc is None or not dc.is_active:
         return None, "این کد کار نکرد 😅 یه بار دیگه چک کن"
     if dc.expires_at:
@@ -1374,7 +1672,7 @@ def validate_code(session, code_str, user_id):
 
 
 def consume_code(session, code_str, user_id):
-    dc, err = validate_code(session, code_str, user_id)
+    dc, err = validate_code(session, code_str, user_id, lock=True)  # قفل ردیف: ظرفیت و یک‌بار-مصرفی همزمان رد نمی‌شود
     if dc is None:
         raise ValueError(err)
     dc.used_count = (dc.used_count or 0) + 1
@@ -1430,15 +1728,72 @@ async def append_status(call: types.CallbackQuery, line, markup=None):
         logging.warning("append_status failed: %s", e)
 
 
-async def notify_staff(bot, text_, markup=None, photo=None):
-    for cid in staff_ids():
+async def _staff_send_one(bot, cid, text_, markup, photo):
+    """یک پیام را برای یک ادمین می‌فرستد؛ عکس → فایل → فقط متن (هیچ رسیدی گم نشود)."""
+    short = len(text_ or "") <= 1000
+    if photo:
+        for method, arg in (("send_photo", "photo"), ("send_document", "document")):
+            try:
+                kw = {"chat_id": cid, arg: photo}
+                if short:
+                    kw.update(caption=text_, reply_markup=markup)
+                await getattr(bot, method)(**kw)
+                if not short:
+                    await bot.send_message(chat_id=cid, text=text_, reply_markup=markup)
+                return True
+            except TelegramRetryAfter as e:
+                await asyncio.sleep(min(5, float(getattr(e, "retry_after", 1) or 1)))
+                try:
+                    kw = {"chat_id": cid, arg: photo}
+                    if short:
+                        kw.update(caption=text_, reply_markup=markup)
+                    await getattr(bot, method)(**kw)
+                    if not short:
+                        await bot.send_message(chat_id=cid, text=text_, reply_markup=markup)
+                    return True
+                except Exception as e2:  # noqa: BLE001
+                    logging.warning("notify_staff %s retry failed for %s: %s", method, cid, e2)
+            except Exception as e:  # noqa: BLE001
+                logging.warning("notify_staff %s failed for %s: %s", method, cid, e)
+        text_ = (text_ or "") + "\n\n⚠️ تصویر رسید ارسال نشد؛ از «مشاهدهٔ درخواست» ببینید."
+    for attempt in range(2):
         try:
-            if photo:
-                await bot.send_photo(chat_id=cid, photo=photo, caption=text_, reply_markup=markup)
-            else:
-                await bot.send_message(chat_id=cid, text=text_, reply_markup=markup)
+            await bot.send_message(chat_id=cid, text=text_, reply_markup=markup)
+            return True
         except Exception as e:  # noqa: BLE001
-            logging.warning("notify_staff failed for %s: %s", cid, e)
+            logging.warning("notify_staff text failed for %s: %s", cid, e)
+            await asyncio.sleep(1.5)
+    return False
+
+
+async def notify_staff(bot, text_, markup=None, photo=None):
+    ids = list(staff_ids())
+
+    async def _one(cid):
+        try:
+            return await asyncio.wait_for(_staff_send_one(bot, cid, text_, markup, photo), timeout=20)
+        except Exception as e:  # noqa: BLE001
+            logging.warning("notify_staff timeout/failure for %s: %s", cid, e)
+            return False
+
+    results = await asyncio.gather(*[_one(c) for c in ids]) if ids else []  # همزمان، نه پشت‌سرهم
+    ok = sum(1 for r in results if r)
+    if ids and not ok:
+        logging.error("notify_staff: برای هیچ ادمینی ارسال نشد!")
+    return ok
+
+
+async def answer_retry(message, text_, tries=3, **kw):
+    """پاسخ به کاربر با تلاش مجدد؛ شکست آن هرگز نباید ثبتِ انجام‌شده را خراب کند."""
+    for i in range(tries):
+        try:
+            return await message.answer(text_, **kw)
+        except TelegramForbiddenError:
+            return None
+        except Exception as e:  # noqa: BLE001
+            logging.warning("answer_retry %s/%s failed: %s", i + 1, tries, e)
+            await asyncio.sleep(1.5 * (i + 1))
+    return None
 
 
 async def send_sticker(bot, chat_id, key):
@@ -1479,13 +1834,19 @@ def voice_problem(message: types.Message):
 # ---------------------------------------------------------------------------
 # کیبوردها
 # ---------------------------------------------------------------------------
-def get_user_keyboard():
-    return build_reply_keyboard()
+def get_user_keyboard(user_id=None):
+    return build_reply_keyboard(user_id)
 
 
 def main_inline_markup(user_id=None):
     """دکمه‌های شیشه‌ای منوی اصلی؛ از «دکمه‌های کاربر» در پنل ادمین قابل تنظیم است."""
-    return InlineKeyboardMarkup(inline_keyboard=ub_build_rows("main", user_id))
+    rows = ub_build_rows("main", user_id)
+    try:
+        if user_id is not None and get_bool("onboard_on") and onboarding_needed(user_id):
+            rows.insert(0, [InlineKeyboardButton(text="🚀 راه‌اندازی سریع (۳ قدم)", callback_data="onb_start")])
+    except Exception as e:  # noqa: BLE001
+        logging.warning("onboarding row failed: %s", e)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def back_home_markup():
@@ -1580,34 +1941,122 @@ def trial_available(user_id):
 def get_admin_main_keyboard(user_id=None):
     b = InlineKeyboardButton
     top = [
-        b(text="🟢 پاسخ داده نشده", callback_data="admin_unanswered"),
-        b(text="🔴 پاسخ داده شده", callback_data="admin_answered"),
+        b(text="🔴 پاسخ داده نشده", callback_data="admin_unanswered"),
+        b(text="🟢 پاسخ داده شده", callback_data="admin_answered"),
     ]
     if user_id is not None and not is_main(user_id):
         # ادمین فرعی: همیشه رسیدها و تیکت‌ها؛ بقیه فقط اگر ادمین اصلی اجازه داده باشد
         perms = staff_perms(user_id)
         optional = [
+            ("users", b(text="📦 سرویس‌های فعال", callback_data="admin_svcs")),
             ("users", b(text="👥 مدیریت کاربران", callback_data="admin_users")),
             ("users", b(text="🩺 عیب‌یابی خودکار", callback_data="diag_home")),
+            ("users", b(text="🚪 خروج کاربران", callback_data="lv_home")),
             ("stats", b(text="📊 آمار کلی فروش", callback_data="admin_sales_stats")),
             ("plans", b(text="📦 مدیریت پلن‌ها", callback_data="admin_plans")),
             ("codes", b(text="🏷 کدهای تخفیف", callback_data="admin_codes")),
             ("broadcast", b(text="📢 پیام همگانی", callback_data="admin_broadcast_start")),
         ]
-        buttons = [b(text="🎫 تیکت‌ها", callback_data="admin_tickets")] + [btn for p, btn in optional if p in perms]
+        buttons = [b(text="🎫 تیکت‌ها", callback_data="admin_tickets"), b(text="📬 بازارسال رسیدها", callback_data="rcp_home")] + [
+            btn for p, btn in optional if p in perms
+        ]
         rows = [top] + [buttons[i : i + 2] for i in range(0, len(buttons), 2)]
         return InlineKeyboardMarkup(inline_keyboard=rows)
+    if get_bool("admin_grouped_panel"):
+        return _admin_grouped_keyboard()
+    pat = parse_layout(get_setting("apat_admin"))
+    if pat:
+        flat = [
+            b(text="👥 مدیریت کاربران", callback_data="admin_users"),
+            b(text="🎫 تیکت‌ها", callback_data="admin_tickets"),
+            b(text="📊 آمار کلی فروش", callback_data="admin_sales_stats"),
+            b(text="🧾 لاگ فعالیت‌ها", callback_data="admin_logs"),
+            b(text="📦 مدیریت پلن‌ها", callback_data="admin_plans"),
+            b(text="🏷 کدهای تخفیف", callback_data="admin_codes"),
+            b(text="📢 پیام همگانی", callback_data="admin_broadcast_start"),
+            b(text="🧰 بکاپ", callback_data="admin_backup"),
+            b(text="🩺 عیب‌یابی خودکار", callback_data="diag_home"),
+            b(text="🚪 خروج کاربران", callback_data="lv_home"),
+            b(text="🎛 دکمه‌های کاربر", callback_data="ubh"),
+            b(text="⚙️ تنظیمات ربات", callback_data="admin_settings"),
+            b(text="📬 بازارسال رسیدها / عذرخواهی", callback_data="rcp_home"),
+            b(text="🪵 لاگ خطاها", callback_data="errlog_home"),
+            b(text="📊 مصرف Railway", callback_data="railway_usage"),
+            b(text="🛠 Railway و GitHub", callback_data="host_home"),
+            b(text="🤖 هوش مصنوعی", callback_data="aip"),
+            b(text="📦 سرویس‌های فعال", callback_data="admin_svcs"),
+            b(text="🎨 رنگ دکمه‌ها", callback_data="bcol"),
+        ]
+        return InlineKeyboardMarkup(inline_keyboard=[top] + apply_layout(flat, pat))
     return InlineKeyboardMarkup(
         inline_keyboard=[
             top,
-            [b(text="👥 مدیریت کاربران", callback_data="admin_users"), b(text="🎫 تیکت‌ها", callback_data="admin_tickets")],
-            [b(text="📊 آمار کلی فروش", callback_data="admin_sales_stats"), b(text="🧾 لاگ فعالیت‌ها", callback_data="admin_logs")],
-            [b(text="📦 مدیریت پلن‌ها", callback_data="admin_plans"), b(text="🏷 کدهای تخفیف", callback_data="admin_codes")],
-            [b(text="📢 پیام همگانی", callback_data="admin_broadcast_start"), b(text="🧰 بکاپ", callback_data="admin_backup")],
-            [b(text="🩺 عیب‌یابی خودکار", callback_data="diag_home")],
-            [b(text="🎛 دکمه‌های کاربر", callback_data="ubh"), b(text="⚙️ تنظیمات ربات", callback_data="admin_settings")],
+            [b(text="📊 آمار فروش", callback_data="admin_sales_stats"), b(text="📦 سرویس‌های فعال", callback_data="admin_svcs")],
+            [b(text="👥 کاربران", callback_data="admin_users"), b(text="🎫 تیکت‌ها", callback_data="admin_tickets")],
+            [b(text="📦 پلن‌ها", callback_data="admin_plans"), b(text="🏷 کدهای تخفیف", callback_data="admin_codes")],
+            [b(text="📢 پیام همگانی", callback_data="admin_broadcast_start"), b(text="📬 بازارسال رسیدها", callback_data="rcp_home")],
+            [b(text="🩺 عیب‌یابی", callback_data="diag_home"), b(text="🚪 خروج کاربران", callback_data="lv_home")],
+            [b(text="🧾 لاگ فعالیت‌ها", callback_data="admin_logs"), b(text="🪵 لاگ خطاها", callback_data="errlog_home")],
+            [b(text="🛠 Railway و GitHub", callback_data="host_home"), b(text="📊 مصرف Railway", callback_data="railway_usage")],
+            [b(text="🎛 دکمه‌های کاربر", callback_data="ubh"), b(text="🤖 هوش مصنوعی", callback_data="aip")],
+            [b(text="🧰 بکاپ", callback_data="admin_backup"), b(text="⚙️ تنظیمات ربات", callback_data="admin_settings")],
+            [b(text="🎨 رنگ دکمه‌ها", callback_data="bcol")],
         ]
     )
+
+
+def _admin_badges():
+    """تعداد درخواست‌های در انتظار و تیکت‌های باز برای نشان‌دادن روی دکمه‌ها."""
+    try:
+        with SessionLocal() as s:
+            un = int(s.query(func.count(Request.id)).filter(Request.status == "unanswered").scalar() or 0)
+            tk = int(s.query(func.count(Ticket.id)).filter(Ticket.status == "open").scalar() or 0)
+        return un, tk
+    except Exception:  # noqa: BLE001
+        return 0, 0
+
+
+def _admin_grouped_keyboard():
+    """پنل ادمین: ۷ ردیف کاری روزمره + دو زیرمنو (ظاهر ربات، ابزارها). عدد روی دکمه‌ها = موارد منتظر."""
+    b = InlineKeyboardButton
+    un, tk = _admin_badges()
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [b(text="🔴 پاسخ داده نشده" + (f" ({un})" if un else ""), callback_data="admin_unanswered"),
+             b(text="🟢 پاسخ داده شده", callback_data="admin_answered")],
+            [b(text="👥 مدیریت کاربران", callback_data="admin_users"),
+             b(text="🎫 تیکت‌ها" + (f" ({tk})" if tk else ""), callback_data="admin_tickets")],
+            [b(text="📊 آمار فروش", callback_data="admin_sales_stats"), b(text="📦 سرویس‌های فعال", callback_data="admin_svcs")],
+            [b(text="📦 مدیریت پلن‌ها", callback_data="admin_plans"), b(text="🏷 کدهای تخفیف", callback_data="admin_codes")],
+            [b(text="📢 پیام همگانی", callback_data="admin_broadcast_start"), b(text="🚪 خروج کاربران", callback_data="lv_home")],
+            [b(text="⚙️ مرکز تنظیمات و ابزارها", callback_data="admin_settings")],
+        ]
+    )
+
+
+@dp.callback_query(F.data == "admin_tools", MainAdmin())
+async def admin_tools_menu(call: types.CallbackQuery):
+    await call.answer()
+    b = InlineKeyboardButton
+    kb = [
+        [b(text="🧰 بکاپ", callback_data="admin_backup"), b(text="🩺 عیب‌یابی خودکار", callback_data="diag_home")],
+        [b(text="🧾 لاگ فعالیت‌ها", callback_data="admin_logs"), b(text="🪵 لاگ خطاها", callback_data="errlog_home")],
+        [b(text="📊 مصرف Railway", callback_data="railway_usage"), b(text="🛠 Railway و GitHub", callback_data="host_home")],
+        [b(text="📬 بازارسال رسیدها / عذرخواهی", callback_data="rcp_home")],
+        [b(text="🔙 پنل مدیریت", callback_data="admin_home")],
+    ]
+    await edit_or_send(call, "🛠 <b>ابزارها و سرور</b>\nبکاپ، لاگ‌ها، عیب‌یابی و مدیریت هاست", InlineKeyboardMarkup(inline_keyboard=kb))
+
+
+@dp.callback_query(F.data == "admin_ui", MainAdmin())
+async def admin_ui_menu(call: types.CallbackQuery):
+    await call.answer()
+    b = InlineKeyboardButton
+    kb = [
+        [b(text="🎛 دکمه‌های کاربر", callback_data="ubh"), b(text="🎨 رنگ دکمه‌ها", callback_data="bcol")],
+        [b(text="🔙 پنل مدیریت", callback_data="admin_home")],
+    ]
+    await edit_or_send(call, "🎛 <b>ظاهر ربات</b>\nچیدمان و رنگ دکمه‌هایی که کاربران می‌بینند", InlineKeyboardMarkup(inline_keyboard=kb))
 
 
 def admin_request_markup(req_id):
@@ -1615,8 +2064,8 @@ def admin_request_markup(req_id):
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                b(text="✅ تایید", callback_data=f"admin_confirm_{req_id}"),
-                b(text="❌ رد درخواست", callback_data=f"admin_reject_{req_id}"),
+                sbtn("✅ تایید", "success", callback_data=f"admin_confirm_{req_id}"),
+                sbtn("❌ رد درخواست", "danger", callback_data=f"admin_reject_{req_id}"),
             ],
             [b(text="⚙️ پنل مدیریت", callback_data="admin_home")],
         ]
@@ -1648,6 +2097,8 @@ def touch_user(tg_user):
                 u.last_seen_iso = now_naive().strftime(TS_FMT)
                 u.active_hour = now_naive().hour
             s.commit()
+        if created and get_int("start_gift_amount") > 0:
+            set_setting(f"sgpend_{tg_user.id}", "1")  # هدیهٔ ثبت‌نام در انتظار دریافت
         if len(_user_seen) > 5000:
             _user_seen.clear()
         _user_seen[tg_user.id] = (tg_user.username, tg_user.first_name, now)
@@ -1670,8 +2121,8 @@ async def _react(event):
                 chat_id=event.message.chat.id, message_id=event.message.message_id,
                 reaction=[ReactionTypeEmoji(emoji="👍")],
             )
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as _err:  # noqa: BLE001
+        logging.debug("silenced error in _react (line 1889): %s", _err)
 
 
 class AccessMiddleware(BaseMiddleware):
@@ -1694,7 +2145,15 @@ class AccessMiddleware(BaseMiddleware):
                 else:
                     await event.answer(esc(msg))
                 return None
-            if get_bool("force_join_on") and not (
+            _mid_payment = False
+            if isinstance(event, types.Message) and (event.photo or event.document):
+                try:
+                    _st = data.get("state")
+                    _cur = await _st.get_state() if _st is not None else None
+                    _mid_payment = bool(_cur and _cur.startswith("PaymentState:"))
+                except Exception:  # noqa: BLE001
+                    _mid_payment = False
+            if get_bool("force_join_on") and not _mid_payment and not (
                 isinstance(event, types.CallbackQuery) and event.data == "fj_check"
             ):
                 if not await is_channel_member(event.bot, user.id):
@@ -1707,6 +2166,15 @@ class AccessMiddleware(BaseMiddleware):
                         and get_bool("referral_on")
                     ):
                         _bind_referral(user.id, event.text.split(" ", 1)[1].strip())
+                    if (
+                        isinstance(event, types.Message)
+                        and event.text
+                        and event.text.startswith("/start ")
+                        and data.get("is_new_user_row")
+                    ):
+                        _src_arg = event.text.split(" ", 1)[1].strip()
+                        if _src_arg.startswith("src_"):
+                            bind_source(user.id, _src_arg)  # منبع تبلیغ حتی اگر هنوز عضو کانال نشده ثبت شود
                     await send_join_prompt(event)
                     return None
             spawn(_react(event))
@@ -1743,6 +2211,7 @@ class ThrottleMiddleware(BaseMiddleware):
     def __init__(self, limit=int(os.environ.get("THROTTLE_LIMIT", "12")), window=float(os.environ.get("THROTTLE_WINDOW", "5"))):
         self.limit, self.window = limit, window
         self.hits: dict = {}
+        self.media_hits: dict = {}
         self.warned: dict = {}
 
     async def __call__(self, handler, event, data):
@@ -1750,6 +2219,16 @@ class ThrottleMiddleware(BaseMiddleware):
         if user is None or is_staff(user.id):
             return await handler(event, data)
         now = time.monotonic()
+        if isinstance(event, types.Message) and (event.photo or event.document):
+            # رسید/آلبوم هرگز بی‌صدا حذف نمی‌شود؛ فقط حد جداگانهٔ سخاوتمندانه برای ضد-اسپم
+            mq = [x for x in self.media_hits.get(user.id, ()) if now - x < 30]
+            mq.append(now)
+            self.media_hits[user.id] = mq
+            if len(self.media_hits) > 5000:
+                self.media_hits = {k: v for k, v in self.media_hits.items() if v and now - v[-1] < 30}
+            if len(mq) > 25:
+                return None
+            return await handler(event, data)
         q = [x for x in self.hits.get(user.id, ()) if now - x < self.window]
         q.append(now)
         self.hits[user.id] = q
@@ -1763,8 +2242,8 @@ class ThrottleMiddleware(BaseMiddleware):
                         await event.answer("⏳ کمی آهسته‌تر لطفاً", show_alert=False)
                     else:
                         await event.answer("⏳ کمی آهسته‌تر لطفاً")
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as _err:  # noqa: BLE001
+                    logging.debug("silenced error in __call__ (line 2010): %s", _err)
             return None
         return await handler(event, data)
 
@@ -1808,16 +2287,37 @@ def build_welcome(user_id, first_name):
         is_new = bool(u.is_new_user) if u else True
         active = s.query(func.count(UserConfig.id)).filter(UserConfig.user_id == user_id).scalar()
         expiring = expiring_list(s, user_id, get_int("reminder_days"))
+        exp_all = [e for (e,) in s.query(UserConfig.expires_at).filter(UserConfig.user_id == user_id).all() if e]
 
+    summary = ""
+    if get_bool("summary_on") and (active or balance):
+        lefts = []
+        for e in exp_all:
+            try:
+                lefts.append((date.fromisoformat(e) - today_iran()).days)
+            except ValueError:
+                pass
+        alive = [d for d in lefts if d >= 0]
+        dead = len([d for d in lefts if d < 0])
+        lines = [f"💳 موجودی: <b>{balance:,}</b> تومان", f"📦 سرویس‌ها: <b>{active}</b>" + (f" ({dead} منقضی)" if dead else "")]
+        if alive:
+            nxt = min(alive)
+            lines.append(f"⏰ نزدیک‌ترین انقضا: <b>{nxt}</b> روز دیگر" if nxt > 0 else "⏰ نزدیک‌ترین انقضا: <b>امروز</b>")
+        summary = "┌ 📋 <b>خلاصه‌ی حساب</b>\n" + "\n".join("│ " + ln for ln in lines) + "\n└─────────\n\n"
+
+    greet = greeting_text() if get_bool("greet_on") else ""
     if custom:
-        body = esc(custom.replace("{name}", name))
+        body = esc(custom.replace("{name}", name).replace("{greeting}", greet))
     elif is_new:
-        body = f"سلام {esc(name)} جان 👋\nخوش اومدی! امروز چی می‌خوای؟"
+        body = f"{greet or 'سلام'} {esc(name)} جان 👋\nخوش اومدی! امروز چی می‌خوای؟"
     else:
         body = (
-            f"خوش برگشتی {esc(name)} جان 😊 دلمون برات تنگ شده بود\n\n"
-            f"💳 موجودی: {balance:,} تومان\n📦 سرویس‌های فعال: {active}"
+            f"{greet} {esc(name)} جان 😊 خوش برگشتی، دلمون برات تنگ شده بود"
+            if greet
+            else f"خوش برگشتی {esc(name)} جان 😊 دلمون برات تنگ شده بود"
         )
+        if not summary:
+            body += f"\n\n💳 موجودی: {balance:,} تومان\n📦 سرویس‌های فعال: {active}"
 
     total, parts = discount_breakdown(user_id)
     if total > 0:
@@ -1831,7 +2331,122 @@ def build_welcome(user_id, first_name):
 
     body += v3_welcome_extras(user_id, is_new)
     body += "\n\nبرای برگشت به منوی اصلی /start رو بزن."
-    return body
+    return summary + body
+
+
+def _grant_start_gift(user_id):
+    """هدیهٔ شارژ کاربر جدید (یک بار برای هر کاربر). مبلغِ داده‌شده را برمی‌گرداند؛ ۰ یعنی چیزی داده نشد."""
+    amount = get_int("start_gift_amount")
+    if amount <= 0:
+        return 0
+    try:
+        with SessionLocal() as s:
+            done = s.query(WalletTx.id).filter(WalletTx.user_id == user_id, WalletTx.reason == "start_gift").first()
+            if done:
+                return 0
+            cap = get_int("start_gift_daily_cap")
+            if cap > 0:
+                today = now_iran().strftime("%Y-%m-%d")
+                if (s.query(func.count(WalletTx.id)).filter(WalletTx.reason == "start_gift", WalletTx.created_iso >= today).scalar() or 0) >= cap:
+                    return -1  # سقف روزانه پر شده
+            u = get_or_create_user(s, user_id, lock=True)
+            before = u.balance or 0
+            after = min(MAX_BALANCE, before + amount)
+            if after <= before:
+                return 0
+            u.balance = after
+            wlog(s, user_id, before, after, "start_gift", "start")
+            s.commit()
+            return after - before
+    except Exception as e:  # noqa: BLE001
+        logging.warning("start gift failed for %s: %s", user_id, e)
+        return 0
+
+
+_sg_lock = asyncio.Lock()
+
+
+async def _deliver_start_gift(bot, uid):
+    """هدیهٔ ثبت‌نام را (اگر در انتظار باشد) یک‌بار می‌دهد. قفل، دوبار شارژ را در رقابت دو مسیر جلوگیری می‌کند."""
+    async with _sg_lock:
+        if get_setting(f"sgpend_{uid}") != "1":
+            return
+        gift = await asyncio.to_thread(_grant_start_gift, uid)
+        set_setting(f"sgpend_{uid}", "")
+    if gift == -1:
+        await _notify_once(bot, f"sgcap_{now_iran().strftime('%Y%m%d')}",
+                           f"⚠️ سقف روزانهٔ هدیهٔ ثبت‌نام ({get_int('start_gift_daily_cap')} نفر) پر شد؛ تا فردا کاربر جدید هدیه نمی‌گیرد.")
+        return
+    if gift:
+        spawn(_start_gift_spike_check(bot))
+        await gsend(
+            bot, uid,
+            f"🎁 <b>هدیهٔ خوش‌آمدگویی!</b>\n{gift:,} تومان به کیف پول شما اضافه شد.\n" + expiry_note("start_gift") + "می‌توانید از آن برای خرید سرویس استفاده کنید.",
+        )
+
+
+async def _notify_once(bot, key, text_):
+    if get_setting(key) == "1":
+        return
+    set_setting(key, "1")
+    try:
+        await notify_staff(bot, text_)
+    except Exception as e:  # noqa: BLE001
+        logging.warning("notify once failed: %s", e)
+
+
+async def _start_gift_spike_check(bot):
+    thr = get_int("start_gift_alert_hour")
+    if thr <= 0:
+        return
+    now = now_iran().replace(tzinfo=None)
+    since = (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M")
+    with SessionLocal() as s:
+        n = int(s.query(func.count(WalletTx.id)).filter(WalletTx.reason == "start_gift", WalletTx.created_iso >= since).scalar() or 0)
+    if n >= thr:
+        await _notify_once(bot, f"sgalert_{now.strftime('%Y%m%d%H')}",
+                           f"🚨 در ساعت اخیر {n} نفر هدیهٔ ثبت‌نام گرفتند (آستانه {thr}). اگر مشکوک است، مبلغ «هدیهٔ شارژ کاربر جدید» را روی ۰ بگذار.")
+
+
+def _gift_channel_url():
+    url = channel_url()
+    if url:
+        return url
+    raw = get_setting("force_join_channel").strip()
+    return f"https://t.me/{raw[1:]}" if raw.startswith("@") else None
+
+
+async def _offer_start_gift(message):
+    uid = message.from_user.id
+    if get_setting(f"sgpend_{uid}") != "1" or get_int("start_gift_amount") <= 0:
+        return
+    need = get_bool("start_gift_need_channel") and get_setting("force_join_channel").strip()
+    if need and not await is_channel_member(message.bot, uid, use_cache=False):
+        b = InlineKeyboardButton
+        rows = []
+        url = _gift_channel_url()
+        if url:
+            rows.append([b(text="📢 عضویت در کانال", url=url)])
+        rows.append([b(text="✅ عضو شدم، دریافت هدیه", callback_data="sgift_claim")])
+        await message.answer(
+            f"🎁 برای دریافت <b>هدیهٔ {get_int('start_gift_amount'):,} تومانی</b> کیف پول، ابتدا در کانال ما عضو شوید و بعد دکمهٔ «عضو شدم» را بزنید.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+        return
+    await _deliver_start_gift(message.bot, uid)
+
+
+@dp.callback_query(F.data == "sgift_claim")
+async def start_gift_claim(call: types.CallbackQuery):
+    uid = call.from_user.id
+    if get_setting(f"sgpend_{uid}") != "1":
+        await call.answer("هدیه‌ای برای دریافت وجود ندارد یا قبلاً دریافت شده.", show_alert=True)
+        return
+    if not await is_channel_member(call.bot, uid, use_cache=False):
+        await call.answer("هنوز عضو کانال نشده‌اید ❗", show_alert=True)
+        return
+    await call.answer()
+    await _deliver_start_gift(call.bot, uid)
 
 
 @dp.message(Command("start"))
@@ -1854,6 +2469,9 @@ async def show_main_menu(
                         me.referred_by = ref_id
                         s.commit()
 
+    if is_new_user_row:
+        await _offer_start_gift(message)
+
     if is_new_user_row and command.args and command.args.startswith("src_"):
         bind_source(message.from_user.id, command.args)
     await send_sticker(message.bot, message.chat.id, "sticker_welcome")
@@ -1869,7 +2487,7 @@ async def show_main_menu(
             logging.warning("banner send failed: %s", e)
     if not sent:
         await message.answer(body, reply_markup=markup)
-    await message.answer("🔽 منوی پایین هم همیشه در دسترسته.", reply_markup=get_user_keyboard())
+    await message.answer("🔽 منوی پایین هم همیشه در دسترسته.", reply_markup=get_user_keyboard(message.from_user.id))
 
 
 @dp.callback_query(F.data == "main_menu")
@@ -1890,9 +2508,60 @@ async def kb_home_message(message: types.Message, state: FSMContext):
     )
 
 
+# --- دستورهای کوتاه منوی «/» (قبل از هندلرهای حالت‌دار ثبت می‌شوند تا همیشه کار کنند) ---
+@dp.message(Command("buy"))
+async def cmd_buy(message: types.Message, state: FSMContext):
+    await message_buy_handler(message, state)
+
+
+@dp.message(Command("my"))
+async def cmd_my(message: types.Message, state: FSMContext):
+    await my_services_handler(message, state)
+
+
+@dp.message(Command("wallet"))
+async def cmd_wallet(message: types.Message, state: FSMContext):
+    await wallet_menu_handler(message, state)
+
+
+@dp.message(Command("support"))
+async def cmd_support(message: types.Message, state: FSMContext):
+    await support_handler(message, state)
+
+
+@dp.message(Command("status"))
+async def cmd_status(message: types.Message, state: FSMContext):
+    await state.clear()
+    b = InlineKeyboardButton
+    await message.answer(
+        status_page_text(),
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[b(text="🎧 پشتیبانی", callback_data="support_menu")], [b(text="🏠 منوی اصلی", callback_data="main_menu")]]
+        ),
+    )
+
+
 # ---------------------------------------------------------------------------
 # تعرفه‌ها
 # ---------------------------------------------------------------------------
+def shop_stepped():
+    """خرید مرحله‌ای فعال است؟ (کلید روشن + حداقل دو دستهٔ فعال دارای پلن)"""
+    if not get_bool("shop_steps_on"):
+        return False
+    try:
+        with SessionLocal() as s:
+            n = (
+                s.query(func.count(func.distinct(Service.category)))
+                .join(Category, Category.key == Service.category)
+                .filter(Category.is_active.is_(True))
+                .scalar()
+            )
+        return (n or 0) >= 2
+    except Exception as e:  # noqa: BLE001
+        logging.warning("shop_stepped failed: %s", e)
+        return False
+
+
 def shop_view(user_id, cat_key=None):
     """تعرفه و خرید در یک صفحه؛ دسته‌ها به‌شکل تب."""
     with SessionLocal() as s:
@@ -1906,6 +2575,16 @@ def shop_view(user_id, cat_key=None):
         if not cats:
             return "فعلاً پلنی برای فروش ثبت نشده است.", back_home_markup()
         keys = [c[0] for c in cats]
+        counts = {
+            k: n for k, n in s.query(Service.category, func.count(Service.id)).group_by(Service.category).all()
+        }
+        mins = {
+            k: m for k, m in s.query(Service.category, func.min(Service.price)).group_by(Service.category).all()
+        }
+        with_plans = [c for c in cats if counts.get(c[0], 0) > 0]
+        stepped = get_bool("shop_steps_on") and len(with_plans) >= 2
+        if stepped and cat_key not in [c[0] for c in with_plans]:
+            return shop_panels_view(user_id, with_plans, counts, mins)
         if cat_key not in keys:
             cat_key = keys[0]
         services = [
@@ -1916,28 +2595,38 @@ def shop_view(user_id, cat_key=None):
     total, parts = discount_breakdown(user_id, "new", cat_key)
     b = InlineKeyboardButton
     cur = next(c for c in cats if c[0] == cat_key)
-    out = "🛒 <b>خرید سرویس</b> | مرحله ۱ از ۳\nیه دسته انتخاب کن، بعدش پلن مورد نظرت رو بزن 👇\n"
+    if stepped:
+        out = shop_head("t_shop_step2")
+    else:
+        out = shop_head("t_shop_cat")
     if total > 0:
         out += "\n" + breakdown_text(total, parts) + "\n"
     left = flash_remaining()
     if left is not None:
         out += f"⏳ تخفیف زمان‌دار {fmt_remaining(left)} دیگر ادامه دارد!\n"
+    _hh = happy_line()
+    if _hh:
+        out += _hh + "\n"
     out += f"\n📂 <b>{esc((cur[2] + ' ' + cur[1]).strip())}</b>\n"
     keyboard = []
     tabs = [
         b(text=("• " if k == cat_key else "") + f"{em} {label}".strip(), callback_data=f"shop_{k}")
         for k, label, em in cats
     ]
-    keyboard.extend(tabs[i : i + 3] for i in range(0, len(tabs), 3))
+    if not stepped:
+        keyboard.extend(tabs[i : i + 3] for i in range(0, len(tabs), 3))
     best = bestseller_id()
-    badge = get_setting("bestseller_label").strip() or "⭐ پرفروش"
+    tags = plan_tags(services, best)
+    plan_btns = []
     for sid, name, price in services:
         final = price_with_percent(price, total)
-        is_best = best is not None and sid == best
-        out += price_line(name, price, final, badge if is_best else "")
-        keyboard.append(
-            [b(text=f"🛒 {name} — {final:,} تومان" + (f" {badge}" if is_best else ""), callback_data=f"buy_{sid}")]
+        tag = tags.get(sid, "")
+        out += price_line(name, price, final, tag)
+        plan_btns.append(
+            sbtn(_fit_label(f"🛒 {name} — {final:,} تومان" + (f" {tag}" if tag else "")), "primary", callback_data=f"buy_{sid}")
         )
+    pat = parse_layout(get_setting("upat_shop2"))
+    keyboard.extend(apply_layout(plan_btns, pat) if pat else [[x] for x in plan_btns])
     if not services:
         out += "فعلاً پلنی در این دسته وجود ندارد.\n"
     if get_bool("loyalty_on"):
@@ -1947,13 +2636,46 @@ def shop_view(user_id, cat_key=None):
             f"۴ خرید 🥈 {get_int('loyalty_silver_percent')}٪ | "
             f"۶ خرید 🥇 {get_int('loyalty_gold_percent')}٪"
         )
+    if stepped:
+        keyboard.append([b(text="🔙 تغییر نوع پنل", callback_data="shopcats")])
+    else:
+        if get_bool("custom_on") and get_int("custom_price_per_gb") > 0:
+            keyboard.append(
+                [b(text=f"✨ پلن دلخواه (هر گیگ {get_int('custom_price_per_gb'):,} تومان)", callback_data="custom_start")]
+            )
+        if get_bool("pick_on"):
+            keyboard.append([b(text="🤔 نمی‌دونم کدوم رو بخرم؟", callback_data="pk_start")])
+        if get_bool("shop_wallet_btn"):
+            keyboard.append([b(text="💳 شارژ کیف پول", callback_data="wallet_menu")])
+    keyboard.append([b(text="🏠 بازگشت به منوی اصلی", callback_data="main_menu")])
+    return out, InlineKeyboardMarkup(inline_keyboard=keyboard)
+
+
+def shop_panels_view(user_id, with_plans, counts, mins):
+    """مرحله ۱: انتخاب نوع پنل (هر دستهٔ فعالِ دارای پلن، شامل دسته‌هایی که ادمین بعداً اضافه کرده)."""
+    b = InlineKeyboardButton
+    out = shop_head("t_shop_step1")
+    left = flash_remaining()
+    if left is not None:
+        out += f"\n⏳ تخفیف زمان‌دار {fmt_remaining(left)} دیگر ادامه دارد!\n"
+    out += "\n"
+    btns = []
+    for key, label, em in with_plans:
+        total, _parts = discount_breakdown(user_id, "new", key)
+        start = price_with_percent(mins.get(key, 0) or 0, total)
+        name = f"{em} {label}".strip()
+        out += f"• <b>{esc(name)}</b> — {counts.get(key, 0)} پلن، از {start:,} تومان\n"
+        btns.append(b(text=name, callback_data=f"shop_{key}"))
+    pat = parse_layout(get_setting("upat_shop1"))
+    keyboard = apply_layout(btns, pat) if pat else [btns[i : i + 2] for i in range(0, len(btns), 2)]
     if get_bool("custom_on") and get_int("custom_price_per_gb") > 0:
         keyboard.append(
             [b(text=f"✨ پلن دلخواه (هر گیگ {get_int('custom_price_per_gb'):,} تومان)", callback_data="custom_start")]
         )
     if get_bool("pick_on"):
         keyboard.append([b(text="🤔 نمی‌دونم کدوم رو بخرم؟", callback_data="pk_start")])
-    keyboard.append([b(text="💳 شارژ کیف پول", callback_data="wallet_menu")])
+    if get_bool("shop_wallet_btn"):
+        keyboard.append([b(text="💳 شارژ کیف پول", callback_data="wallet_menu")])
     keyboard.append([b(text="🏠 بازگشت به منوی اصلی", callback_data="main_menu")])
     return out, InlineKeyboardMarkup(inline_keyboard=keyboard)
 
@@ -1974,6 +2696,12 @@ async def message_buy_handler(message: types.Message, state: FSMContext):
 async def main_buy_handler(call: types.CallbackQuery, state: FSMContext):
     await call.answer()
     await state.clear()
+    await _show_shop(call, call.from_user.id)
+
+
+@dp.callback_query(F.data == "shopcats")
+async def shop_cats_handler(call: types.CallbackQuery):
+    await call.answer()
     await _show_shop(call, call.from_user.id)
 
 
@@ -2009,14 +2737,15 @@ def compute_checkout(user_id, data):
     sid = data.get("service_id")
     gb, days = data.get("custom_gb"), data.get("custom_days")
     is_custom = bool(gb and days)
+    qty = max(1, int(data.get("custom_qty") or 1)) if is_custom else 1
     if not sid and not is_custom:
         return None
     custom_days = None
     with SessionLocal() as s:
         if is_custom:
             sid = None
-            label = f"✨ پلن دلخواه - {gb} گیگ - {days} روزه"
-            base = custom_price(gb, days)
+            label = f"✨ پلن دلخواه - {gb} گیگ - {days} روزه" + (f" × {qty} عدد" if qty > 1 else "")
+            base = custom_price(gb, days) * qty
             custom_days = days
         else:
             svc = s.get(Service, sid)
@@ -2036,11 +2765,17 @@ def compute_checkout(user_id, data):
     if code and not dsc_applies("code", ptype, cat):
         code, code_pct = None, 0
     total, parts = discount_breakdown(user_id, ptype, cat)
-    percent = min(total + code_pct, discount_cap())
+    lt_pct = 0
+    if is_custom and get_bool("longterm_on") and (custom_days or 0) >= 60:
+        lt_pct = min(get_int("longterm_max"), ((custom_days // 30) - 1) * get_int("longterm_per_month"))
+        if lt_pct > 0:
+            parts = list(parts) + [(lt_pct, "تخفیف بلندمدت")]
+    percent = min(total + code_pct + lt_pct, discount_cap())
     return dict(
         service_id=sid, label=label, base=base, percent=percent, parts=parts,
         code=code, code_pct=code_pct, final=price_with_percent(base, percent),
         renew_cfg_id=data.get("renew_cfg_id"), custom_days=custom_days,
+        custom_gb=gb if is_custom else None, lt_pct=lt_pct, qty=qty,
     )
 
 
@@ -2050,30 +2785,38 @@ def checkout_view(co, balance=0):
     else:
         price_display = f"{co['base']:,} تومان"
     title = "🔄 تمدید سرویس" if co["renew_cfg_id"] else "🛒 سفارش شما"
-    out = f"<b>مرحله ۲ از ۳ | پرداخت</b>\n\n{title}: {esc(co['label'])}\n💰 قیمت: {price_display}\n"
+    out = f"<b>مرحله {'۳ از ۴' if shop_stepped() else '۲ از ۳'} | پرداخت</b>\n\n{title}: {esc(co['label'])}\n💰 قیمت: {price_display}\n"
     if co["percent"] > 0:
         extra = f"{co['code_pct']}٪ کد تخفیف" if co["code"] else None
         out += breakdown_text(co["percent"], co["parts"], extra) + "\n"
+    if co.get("custom_gb") and (co.get("custom_days") or 0) >= 60 and get_bool("longterm_on"):
+        q_ = max(1, co.get("qty") or 1)
+        monthly = int(co["final"] / q_ / (co["custom_days"] / 30.0))
+        ref30 = price_with_percent(custom_price(co["custom_gb"], 30), max(0, co["percent"] - co.get("lt_pct", 0)))
+        line = f"📆 قیمت ماهانه: ≈ <b>{monthly:,}</b> تومان"
+        if ref30 > monthly:
+            line += f" — {int((ref30 - monthly) * 100 / ref30)}٪ ارزان‌تر از خرید ماهانه"
+        out += line + "\n"
     out += f"\n💳 موجودی کیف پولت: {balance:,} تومان\n"
     b = InlineKeyboardButton
-    rows = []
+    btns = []
     if balance >= co["final"]:
         out += "\nروش پرداخت رو انتخاب کن:"
-        rows.append([b(text="💳 پرداخت از کیف پول (سریع‌تر)", callback_data="pay_with_wallet")])
-        rows.append([b(text="🏦 کارت‌به‌کارت", callback_data="confirm_payment")])
+        btns.append(sbtn("💳 پرداخت از کیف پول (سریع‌تر)", "success", callback_data="pay_with_wallet"))
+        btns.append(b(text="🏦 کارت‌به‌کارت", callback_data="confirm_payment"))
     else:
         shortage = co["final"] - balance
         out += f"\nفقط {shortage:,} تومان کم داری! با یه شارژ سریع، خریدت تموم میشه 💪\nروش پرداخت رو انتخاب کن:"
-        rows.append([b(text=f"➕ شارژ و خرید ({shortage:,} تومان کم)", callback_data="short_charge")])
-        rows.append([b(text="🏦 کارت‌به‌کارت", callback_data="confirm_payment")])
-    rows.append(
-        [
-            b(text="❌ حذف کد تخفیف", callback_data="remove_code")
-            if co["code"]
-            else b(text="🏷 کد تخفیف دارم", callback_data="use_code")
-        ]
+        btns.append(b(text=f"➕ شارژ و خرید ({shortage:,} تومان کم)", callback_data="short_charge"))
+        btns.append(b(text="🏦 کارت‌به‌کارت", callback_data="confirm_payment"))
+    btns.append(
+        b(text="❌ حذف کد تخفیف", callback_data="remove_code")
+        if co["code"]
+        else b(text="🏷 کد تخفیف دارم", callback_data="use_code")
     )
-    rows.append([b(text="⬅️ انصراف و بازگشت", callback_data="main_buy")])
+    btns.append(b(text="⬅️ انصراف و بازگشت", callback_data="main_buy"))
+    pat = parse_layout(get_setting("upat_shop3"))
+    rows = apply_layout(btns, pat) if pat else [[x] for x in btns]
     return out + trust_footer(), InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -2092,6 +2835,71 @@ async def send_checkout(target, state, user_id):
     await reply_to(target, out, markup)
 
 
+def _strip_qty_label(plan):
+    return re.sub(r"\s*×\s*\d+\s*عدد\s*$", "", plan or "")
+
+
+def custom_qty_max():
+    return max(1, get_int("custom_max_qty") or 10)
+
+
+def _gb_next(v, gmin, gmax):
+    n = v + 1 if v < 10 else v + 10
+    return min(max(n, gmin), gmax)
+
+
+def _gb_prev(v, gmin, gmax):
+    n = v - 1 if v <= 10 else max(10, v - 10)
+    return min(max(n, gmin), gmax)
+
+
+def _cs_vals(data):
+    gmin, gmax, dmin, dmax = custom_limits()
+    gb = min(max(int(data.get("cs_gb") or gmin), gmin), gmax)
+    days = min(max(int(data.get("cs_days") or max(30, dmin)), dmin), dmax)
+    qty = min(max(int(data.get("cs_qty") or 1), 1), custom_qty_max())
+    return gb, days, qty
+
+
+def custom_stepper_view(data):
+    gb, days, qty = _cs_vals(data)
+    gmin, gmax, dmin, dmax = custom_limits()
+    price = custom_price(gb, days) * qty
+    out = (
+        f"🧾 <b>فاکتور خرید [ {days} روز - {gb} گیگابایت ]</b>\n\n"
+        f"📦 حجم: <b>{gb}</b> گیگابایت\n"
+        f"⏳ زمان: <b>{days}</b> روز\n"
+        f"🔢 تعداد سفارش: <b>{qty}</b> عدد\n"
+        f"💰 مبلغ: <b>{price:,}</b> تومان\n\n"
+        f"ℹ️ محدودیت‌ها: حجم {gmin} تا {gmax} گیگ | زمان {dmin} تا {dmax} روز | حداکثر {custom_qty_max()} سفارش"
+    )
+    b = InlineKeyboardButton
+
+    def row(k, val):
+        return [b(text="➖ کاهش", callback_data=f"cs_{k}_d"), b(text=val, callback_data="cs_nop"),
+                b(text="➕ افزایش", callback_data=f"cs_{k}_u")]
+
+    pat = parse_layout(get_setting("upat_shop4"))
+    if pat:
+        # چیدمان دلخواه ادمین: همه‌ی دکمه‌ها به‌ترتیب (عنوان، کاهش، مقدار، افزایش، ...) طبق الگو ردیف‌بندی می‌شوند
+        flat = []
+        for ttl, k, val in (("📦 حجم", "g", f"{gb} گیگابایت"), ("⏳ زمان", "d", f"{days} روز"), ("🔢 تعداد سفارش", "q", f"{qty} عدد")):
+            flat.append(b(text=ttl, callback_data="cs_nop"))
+            flat.extend(row(k, val))
+        flat.append(sbtn("✅ تأیید و پرداخت", "success", callback_data="cs_ok"))
+        flat.append(b(text="⬅️ بازگشت", callback_data="main_buy"))
+        rows = apply_layout(flat, pat)
+    else:
+        rows = [
+            [b(text="📦 حجم", callback_data="cs_nop")], row("g", f"{gb} گیگابایت"),
+            [b(text="⏳ زمان", callback_data="cs_nop")], row("d", f"{days} روز"),
+            [b(text="🔢 تعداد سفارش", callback_data="cs_nop")], row("q", f"{qty} عدد"),
+            [sbtn("✅ تأیید و پرداخت", "success", callback_data="cs_ok")],
+            [b(text="⬅️ بازگشت", callback_data="main_buy")],
+        ]
+    return out, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 @dp.callback_query(F.data == "custom_start")
 async def custom_start_handler(call: types.CallbackQuery, state: FSMContext):
     if not get_bool("custom_on") or get_int("custom_price_per_gb") <= 0:
@@ -2099,49 +2907,60 @@ async def custom_start_handler(call: types.CallbackQuery, state: FSMContext):
         return
     await call.answer()
     await state.clear()
-    gmin, gmax, _dmin, _dmax = custom_limits()
-    await state.set_state(PaymentState.custom_gb)
-    out = (
-        "✨ <b>پلن دلخواه | حجم</b>\n\n"
-        f"💰 قیمت هر گیگ: {get_int('custom_price_per_gb'):,} تومان\n\n"
-        f"حجم موردنظر را به <b>گیگ</b> و به‌صورت عدد بفرستید ({gmin} تا {gmax}):"
-    )
-    markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ انصراف", callback_data="main_buy")]])
+    gmin, _gmax, dmin, _dmax = custom_limits()
+    await state.update_data(cs_gb=gmin, cs_days=max(30, dmin), cs_qty=1)
+    out, markup = custom_stepper_view(await state.get_data())
     await edit_or_send(call, out, markup)
 
 
-@dp.message(PaymentState.custom_gb, ~F.text.in_(MENU_TEXTS))
-async def custom_gb_entered(message: types.Message, state: FSMContext):
+@dp.callback_query(F.data == "cs_nop")
+async def custom_nop(call: types.CallbackQuery):
+    await call.answer()
+
+
+@dp.callback_query(F.data.regexp(r"^cs_[gdq]_[ud]$"))
+async def custom_step(call: types.CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    if "cs_gb" not in data:  # حالت از دست رفته (مثلاً ریستارت ربات)
+        await call.answer()
+        await custom_start_handler(call, state)
+        return
+    gb, days, qty = _cs_vals(data)
     gmin, gmax, dmin, dmax = custom_limits()
-    n = parse_int_input(message.text)
-    if n is None or not (gmin <= n <= gmax):
-        await message.answer(f"یک عدد بین {gmin} تا {gmax} بفرستید.", reply_markup=nav_markup("main_buy", "⬅️ انصراف"))
+    _, kind, direction = call.data.split("_")
+    up = direction == "u"
+    if kind == "g":
+        gb = _gb_next(gb, gmin, gmax) if up else _gb_prev(gb, gmin, gmax)
+    elif kind == "d":
+        days = min(days + 10, dmax) if up else max(days - 10, dmin)
+    else:
+        qty = min(qty + 1, custom_qty_max()) if up else max(qty - 1, 1)
+    old = _cs_vals(data)
+    if (gb, days, qty) == old:
+        await call.answer("به حد مجاز رسیدی" if up else "پایین‌تر از این مجاز نیست")
         return
-    await state.update_data(custom_gb=n)
-    await state.set_state(PaymentState.custom_days)
-    markup = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="✏️ تغییر حجم", callback_data="custom_start")],
-            [InlineKeyboardButton(text="⬅️ انصراف", callback_data="main_buy")],
-        ]
-    )
-    await message.answer(
-        f"✨ <b>پلن دلخواه | مدت</b>\n\n📦 حجم انتخابی: {n} گیگ\n\n"
-        f"تعداد <b>روز</b> را به‌صورت عدد بفرستید ({dmin} تا {dmax}):",
-        reply_markup=markup,
-    )
+    await call.answer()
+    await state.update_data(cs_gb=gb, cs_days=days, cs_qty=qty)
+    out, markup = custom_stepper_view(await state.get_data())
+    try:
+        await call.message.edit_text(out, reply_markup=markup)
+    except Exception as e:  # noqa: BLE001
+        logging.debug("custom stepper edit failed: %s", e)
 
 
-@dp.message(PaymentState.custom_days, ~F.text.in_(MENU_TEXTS))
-async def custom_days_entered(message: types.Message, state: FSMContext):
-    _gmin, _gmax, dmin, dmax = custom_limits()
-    n = parse_int_input(message.text)
-    if n is None or not (dmin <= n <= dmax):
-        await message.answer(f"یک عدد بین {dmin} تا {dmax} بفرستید.", reply_markup=nav_markup("main_buy", "⬅️ انصراف", extra=[[InlineKeyboardButton(text="✏️ تغییر حجم", callback_data="custom_start")]]))
+@dp.callback_query(F.data == "cs_ok")
+async def custom_confirm(call: types.CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    if "cs_gb" not in data:
+        await call.answer()
+        await custom_start_handler(call, state)
         return
-    await state.update_data(service_id=None, renew_cfg_id=None, code=None, custom_days=n)
+    gb, days, qty = _cs_vals(data)
+    await call.answer()
+    await state.update_data(service_id=None, renew_cfg_id=None, code=None,
+                            custom_gb=gb, custom_days=days, custom_qty=qty)
     await state.set_state(PaymentState.waiting_for_receipt)
-    await send_checkout(message, state, message.from_user.id)
+    await send_checkout(call, state, call.from_user.id)
 
 
 @dp.callback_query(F.data.startswith("buy_"))
@@ -2247,6 +3066,7 @@ def build_request(session, user_id, co, paid_wallet, receipt_id):
         config_id=co["renew_cfg_id"],
         service_id=co["service_id"],
         custom_days=co.get("custom_days"),
+        qty=co.get("qty") or 1,
         discount_code=co["code"],
     )
     session.add(req)
@@ -2272,38 +3092,40 @@ def request_caption(req_id, tg_user, co, req_type, via_wallet, pay_amount=None):
 
 @dp.callback_query(F.data == "pay_with_wallet")
 async def pay_with_wallet_handler(call: types.CallbackQuery, state: FSMContext):
-    data = await state.get_data()
-    co = compute_checkout(call.from_user.id, data)
-    if co is None:
-        await call.answer("این سفارش دیگه معتبر نیست، دوباره از خرید شروع کن 🔄", show_alert=True)
-        return
-
     user_id = call.from_user.id
-    with SessionLocal() as s:
-        user = get_or_create_user(s, user_id, lock=True)
-        balance = user.balance or 0
-        if balance < co["final"]:
-            await call.answer(
-                f"موجودی شما ({balance:,} تومان) برای پرداخت این سرویس کافی نیست.", show_alert=True
-            )
+    async with user_lock(user_id):
+        data = await state.get_data()
+        co = compute_checkout(user_id, data)
+        if co is None:
+            await call.answer("این سفارش دیگه معتبر نیست، دوباره از خرید شروع کن 🔄", show_alert=True)
             return
-        try:
-            req = build_request(s, user_id, co, True, "None")
-        except ValueError as e:
-            await call.answer(str(e), show_alert=True)
-            return
-        user.balance = balance - co["final"]
-        wlog(s, user_id, balance, user.balance, "wallet_purchase", req.id)
-        req_id, req_type = req.id, req.req_type
-        s.commit()
+        with SessionLocal() as s:
+            user = get_or_create_user(s, user_id, lock=True)
+            balance = user.balance or 0
+            if balance < co["final"]:
+                await call.answer(
+                    f"موجودی شما ({balance:,} تومان) برای پرداخت این سرویس کافی نیست.", show_alert=True
+                )
+                return
+            try:
+                req = build_request(s, user_id, co, True, "None")
+            except ValueError as e:
+                await call.answer(str(e), show_alert=True)
+                return
+            user.balance = balance - co["final"]
+            wlog(s, user_id, balance, user.balance, "wallet_purchase", req.id)
+            req_id, req_type = req.id, req.req_type
+            s.commit()
+        await state.clear()  # داخل قفل؛ کلیک دوم داده‌ای پیدا نمی‌کند
 
-    await state.clear()  # قبل از هر await شبکه‌ای، تا کلیک دوباره سفارش تکراری نسازد
     await call.answer()
-    await edit_or_send(
-        call,
-        fill_text("t_wallet_paid") + "\n\n" + pending_notice(),
-        status_markup(req_id),
-    )
+    _w_base = fill_text("t_wallet_paid") + "\n\n" + pending_notice()
+    _w_card = pending_card(req_id, co["label"], co["final"], True)
+    if _w_card:
+        _w_base += "\n\n" + _w_card
+    await edit_or_send(call, _w_base, status_markup(req_id))
+    live_register(req_id, call.message, _w_base)
+    spawn(live_progress(call.bot, req_id))
     await send_sticker(call.bot, call.message.chat.id, "sticker_purchase")
     await notify_staff(call.bot, request_caption(req_id, call.from_user, co, req_type, True), admin_request_markup(req_id))
 
@@ -2322,8 +3144,9 @@ async def confirm_payment_handler(call: types.CallbackQuery, state: FSMContext):
     fstep(call.from_user.id, "pay")
     card_no, card_holder = pick_card(call.from_user.id)
     out = (
-        "<b>مرحله ۳ از ۳ | واریز و ارسال رسید</b>\n\n"
+        f"<b>مرحله {'۴ از ۴' if shop_stepped() else '۳ از ۳'} | واریز و ارسال رسید</b>\n\n"
         f"📦 {esc(co['label'])}\n💰 مبلغ قابل پرداخت: <b>{amount:,}</b> تومان\n"
+        + cashback_hint(call.from_user.id, co["final"])
         + pay_note(co["final"], amount)
         + "\n"
         f"💳 شماره کارت:\n<code>{esc(card_no)}</code>\n"
@@ -2362,11 +3185,12 @@ async def short_charge_handler(call: types.CallbackQuery, state: FSMContext):
         balance = (u.balance if u else 0) or 0
     amount = min(max(co["final"] - balance, get_int("min_charge"), 1), 100000000)
     await call.answer()
+    await state.set_state(None)  # دیگر در حالت «رسید خرید» نیست؛ فقط با «ارسال رسید واریز» وارد مرحلهٔ رسید شارژ می‌شود
     await state.update_data(
         pending_order=dict(
             service_id=data.get("service_id"), custom_gb=data.get("custom_gb"),
             custom_days=data.get("custom_days"), code=data.get("code"),
-            renew_cfg_id=data.get("renew_cfg_id"),
+            renew_cfg_id=data.get("renew_cfg_id"), custom_qty=data.get("custom_qty"),
         )
     )
     await send_charge_instructions(
@@ -2383,7 +3207,7 @@ async def receipt_fingerprint(bot, photo):
         return uniq, None
     try:
         buf = io.BytesIO()
-        await bot.download(photo.file_id, destination=buf)
+        await asyncio.wait_for(bot.download(photo.file_id, destination=buf), timeout=8)
         digest = hashlib.sha256(buf.getvalue()).hexdigest()
     except Exception as e:  # noqa: BLE001
         logging.warning("receipt hash failed: %s", e)
@@ -2431,8 +3255,8 @@ def safe_find_duplicate(s, uniq, digest):
         logging.exception("duplicate check failed: %s", e)
         try:
             s.rollback()
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as e:  # noqa: BLE001
+            logging.warning("session rollback failed: %s", e)
         return None
 
 
@@ -2458,12 +3282,98 @@ async def handle_duplicate_receipt(message: types.Message, dup):
     )
 
 
+_RECEIPT_OK: dict = {}  # user_id -> (زمان, media_group_id, message_id) آخرین رسید موفق
+_ORPHAN_SEEN: dict = {}  # user_id -> زمان آخرین پاسخ «بدون سفارش» (ضد تکرار)
+
+
+def mark_receipt_ok(message: types.Message):
+    if len(_RECEIPT_OK) > 5000:
+        _RECEIPT_OK.clear()
+    _RECEIPT_OK[message.from_user.id] = (time.time(), message.media_group_id, message.message_id)
+
+
+async def forward_receipt_to_staff(message: types.Message, note: str):
+    """رسیدی که به هر دلیل ثبت خودکار نشد را با توضیح برای ادمین می‌فرستد تا هرگز گم نشود."""
+    media = receipt_media(message)
+    b = InlineKeyboardButton
+    await notify_staff(
+        message.bot,
+        f"⚠️ <b>رسید نیازمند بررسی دستی</b>\n👤 {user_label(message.from_user)} (<code>{message.from_user.id}</code>)\n{note}",
+        InlineKeyboardMarkup(inline_keyboard=[[b(text="✉️ پیام به کاربر", callback_data=f"pm_{message.from_user.id}")]]),
+        photo=media.file_id if media else None,
+    )
+
+
+def _recent_request_for(user_id, minutes=45):
+    """آخرین درخواست کاربر اگر در چند دقیقهٔ اخیر ثبت شده و رد نشده باشد."""
+    try:
+        with SessionLocal() as s:
+            r = s.query(Request).filter(Request.user_id == user_id).order_by(Request.id.desc()).first()
+            if r is None or r.status == "rejected" or not r.created_iso:
+                return None
+            created = datetime.strptime(r.created_iso, "%Y-%m-%dT%H:%M")
+            if 0 <= (now_naive() - created).total_seconds() <= minutes * 60:
+                return r.id
+    except Exception as e:  # noqa: BLE001
+        logging.warning("recent request lookup failed: %s", e)
+    return None
+
+
+async def handle_stateless_receipt(message: types.Message):
+    """عکس/فایل تصویری که state مرحلهٔ رسید ندارد (ری‌استارت، انقضا، ارسال دوم/آلبوم).
+    کاربر هرگز بی‌جواب نمی‌ماند و رسید برای ادمین فوروارد می‌شود."""
+    uid = message.from_user.id
+    if is_staff(uid):
+        return
+    ok = _RECEIPT_OK.get(uid)
+    if ok and time.time() - ok[0] < 600 and message.media_group_id and ok[1] == message.media_group_id:
+        return  # بقیهٔ عکس‌های همان آلبوم؛ سفارش قبلاً ثبت شده
+    now = time.time()
+    if now - _ORPHAN_SEEN.get(uid, 0) < 20:
+        return  # چند عکس پشت‌سرهم → فقط یک پاسخ
+    if len(_ORPHAN_SEEN) > 5000:
+        _ORPHAN_SEEN.clear()
+    _ORPHAN_SEEN[uid] = now
+    b = InlineKeyboardButton
+    rid = _recent_request_for(uid)
+    if rid:
+        await answer_retry(
+            message,
+            f"✅ رسیدت قبلاً با کد <b>#{rid}</b> ثبت شده و در صف بررسیه.\n"
+            "این عکس رو هم برای پشتیبانی فرستادم؛ نیازی به ارسال دوباره نیست 🙏",
+            reply_markup=status_markup(rid),
+        )
+        await forward_receipt_to_staff(message, f"📎 تصویر اضافه از کاربر (درخواست #{rid})")
+        return
+    try:
+        with SessionLocal() as _s:
+            glog_add(_s, uid, "orphan_receipt", message.message_id)
+            _s.commit()
+    except Exception as e:  # noqa: BLE001
+        logging.warning("orphan log failed: %s", e)
+    await answer_retry(
+        message,
+        "🙏 ببخشید، ارتباط سفارشت با این عکس قطع شده بود و نتونستم خودکار ثبتش کنم.\n"
+        "عکس رو برای پشتیبانی فرستادم تا دستی بررسی بشه؛ اگه تا چند دقیقه خبری نشد، "
+        "از «🛒 خرید سرویس» دوباره سفارش بده و رسید رو بفرست.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[b(text="🛒 خرید سرویس", callback_data="main_buy")]]),
+    )
+    await forward_receipt_to_staff(
+        message, "کاربر رسید فرستاد ولی سفارش فعالی نداشت (احتمالاً ری‌استارت/انقضا). سفارش را دستی ثبت یا با کاربر هماهنگ کنید."
+    )
+
+
 async def receipt_handler(message: types.Message, state: FSMContext):
     data = await state.get_data()
     co = compute_checkout(message.from_user.id, data)
     if co is None:
         await state.clear()
-        await message.answer("این سفارش دیگه معتبر نیست، دوباره از خرید شروع کن 🔄")
+        await answer_retry(
+            message,
+            "این سفارش دیگه معتبر نیست 🔄 ولی نگران نباش، رسیدت رو برای پشتیبانی فرستادم تا بررسی کنن. "
+            "اگه هنوز پرداخت نکردی، دوباره از خرید شروع کن.",
+        )
+        await forward_receipt_to_staff(message, "سفارش کاربر منقضی/نامعتبر شده بود (مثلاً تغییر قیمت یا پلن) ولی رسید فرستاد.")
         return
 
     user_id = message.from_user.id
@@ -2490,20 +3400,28 @@ async def receipt_handler(message: types.Message, state: FSMContext):
         await handle_duplicate_receipt(message, dup)
         return
 
-    await state.clear()
-    fstep(user_id, "receipt")
-    await message.answer(
-        fill_text("t_receipt_ok", date=get_current_jalali()) + "\n\n" + pending_notice(),
-        reply_markup=status_markup(req_id),
-    )
-    await send_sticker(message.bot, message.chat.id, "sticker_purchase")
+    mark_receipt_ok(message)  # از این لحظه سفارش ثبت‌شده است؛ خطای بعدی نباید به کاربر «ناموفق» نشان بدهد
+    try:
+        await state.clear()
+        fstep(user_id, "receipt")
+    except Exception as e:  # noqa: BLE001
+        logging.warning("post-commit cleanup failed: %s", e)
+    _rc_base = fill_text("t_receipt_ok", date=get_current_jalali()) + "\n\n" + pending_notice()
+    _rc_card = pending_card(req_id, co["label"], co["final"])
+    if _rc_card:
+        _rc_base += "\n\n" + _rc_card
+    _rc_msg = await answer_retry(message, _rc_base, reply_markup=status_markup(req_id))
+    live_register(req_id, _rc_msg, _rc_base)
+    spawn(live_progress(message.bot, req_id))
+    spawn(send_sticker(message.bot, message.chat.id, "sticker_purchase"))  # غیرحیاتی؛ مسیر اصلی را کند نکند
     await notify_staff(
         message.bot, request_caption(req_id, message.from_user, co, req_type, False, pay_amt),
         admin_request_markup(req_id), photo=photo_id,
     )
+    spawn(ai_check_receipt(message.bot, req_id, photo_id, int(pay_amt or co["final"] or 0), "buy"))
 
 
-BUILD_TAG = "growth-pack-v12b"
+BUILD_TAG = "v13-ui-sales-pack-footer4-host"
 
 
 def has_receipt_media(message: types.Message) -> bool:
@@ -2536,12 +3454,29 @@ async def receipt_router(message: types.Message, state: FSMContext):
     if has_receipt_media(message):
         async with user_lock(message.from_user.id):
             cur = await state.get_state()
-            if cur is None:  # عکس دوم آلبوم/ارسال همزمان: سفارش قبلاً ثبت شده
+            if cur is None:  # عکس دوم آلبوم/ارسال همزمان یا state گم‌شده
+                await handle_stateless_receipt(message)
                 return
-            if cur == PaymentState.waiting_for_charge_receipt.state:
-                await process_charge_receipt_handler(message, state)
-            else:
-                await receipt_handler(message, state)
+            try:
+                if cur == PaymentState.waiting_for_charge_receipt.state:
+                    await process_charge_receipt_handler(message, state)
+                else:
+                    await receipt_handler(message, state)
+            except Exception as e:  # noqa: BLE001
+                logging.exception("receipt processing failed for %s: %s", message.from_user.id, e)
+                ok = _RECEIPT_OK.get(message.from_user.id)
+                if ok and ok[2] == message.message_id:
+                    return  # سفارش ثبت شده؛ فقط مرحلهٔ پس از آن خطا داشته
+                await answer_retry(
+                    message,
+                    "⚠️ موقع ثبت رسید مشکلی پیش اومد، ولی رسیدت گم نشد؛ برای پشتیبانی فرستادم تا دستی ثبت بشه 🙏\n"
+                    "نیازی به ارسال دوباره نیست. اگه خواستی می‌تونی چند لحظهٔ دیگه دوباره بفرستی.",
+                )
+                try:
+                    await forward_receipt_to_staff(message, f"خطا هنگام ثبت خودکار رسید: <code>{esc(type(e).__name__)}: {esc(str(e)[:150])}</code>")
+                    await report_error(message.bot, "ثبت رسید", e)
+                except Exception as e2:  # noqa: BLE001
+                    logging.error("forward after receipt failure failed: %s", e2)
         return
     if message.document:
         await message.answer("رسید رو به‌صورت «عکس» بفرست (فایل تصویری هم قبوله، PDF نه) 📸", reply_markup=_receipt_nav(cur))
@@ -2575,14 +3510,119 @@ async def _render_wallet(target):
     buttons = [b(text=f"{a:,} تومان", callback_data=f"charge_{a}") for a in amounts]
     rows = [buttons[i : i + 2] for i in range(0, len(buttons), 2)]
     rows.append([b(text="✍️ مبلغ دلخواه", callback_data="charge_custom")])
-    rows.append([b(text="🏠 بازگشت به منوی اصلی", callback_data="main_menu")])
+    rows.append([b(text="⬅️ برگشت به کیف پول", callback_data="wallet_home"), b(text="🏠 منوی اصلی", callback_data="main_menu")])
     await reply_to(target, out, InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+WALLET_HOME_TX_LIMIT = 5
+WALLET_PAGE_SIZE = 10
+WALLET_AMOUNTS_PER_ROW = 3  # مبلغ‌های شارژ سریع در هر ردیف
+WALLET_HIDDEN_REASONS = ("baseline_fix",)  # اصلاح‌های حسابداری داخلی؛ به کاربر نشان داده نمی‌شود
+WALLET_SHORT_LABELS = {
+    "charge_confirmed": "شارژ", "charge_bonus": "پاداش شارژ", "wallet_purchase": "خرید سرویس",
+    "wallet_addon": "خرید افزونه", "refund_rejected": "بازگشت وجه", "service_refund": "بازگشت وجه",
+    "referral_reward": "پاداش دعوت", "invitee_reward": "هدیهٔ دعوت", "club_redeem": "امتیاز باشگاه",
+    "delay_compensation": "جبران تأخیر", "gift_code": "کد هدیه", "lottery": "جایزه قرعه‌کشی",
+    "transfer_in": "دریافت انتقال", "transfer_out": "انتقال", "admin_gift_all": "🎁 هدیه مدیریت", "start_gift": "🎁 هدیه خوش‌آمدگویی", "admin_gift_all_reverse": "برگشت هدیه", "gift_expired": "⌛️ انقضای هدیه",
+    "admin_adjust": "اصلاح مدیریت", "gift_buy": "خرید کد هدیه", "agent_commission": "پورسانت",
+}
+
+
+def _wallet_iso_to_jalali(iso, short=False):
+    try:
+        dt = datetime.fromisoformat((iso or "")[:19])
+        return jdatetime.datetime.fromgregorian(datetime=dt).strftime("%m/%d" if short else "%Y/%m/%d %H:%M")
+    except Exception:  # noqa: BLE001
+        return "-"
+
+
+def _wallet_tx_query(s, user_id):
+    return s.query(WalletTx.delta, WalletTx.reason, WalletTx.created_iso).filter(
+        WalletTx.user_id == user_id, WalletTx.delta != 0, WalletTx.reason.notin_(WALLET_HIDDEN_REASONS)
+    )
+
+
+def _wallet_tx_line(delta, reason, iso):
+    label = esc(WALLET_SHORT_LABELS.get(reason) or WL_REASONS.get(reason, reason or "تراکنش"))
+    return f"{'➕' if delta > 0 else '➖'} {abs(delta):,}  {label} · {_wallet_iso_to_jalali(iso, short=True)}"
+
+
+def _wallet_tx_lines(user_id, limit=WALLET_HOME_TX_LIMIT):
+    with SessionLocal() as s:
+        rows = _wallet_tx_query(s, user_id).order_by(WalletTx.id.desc()).limit(limit).all()
+    return [_wallet_tx_line(*r) for r in rows]
+
+
+async def _render_wallet_home(target):
+    """کیف پول: موجودی، چند تراکنش آخر و شارژ سریع با یک لمس (همان‌جا، بدون مرحلهٔ اضافه)."""
+    uid = target.from_user.id
+    with SessionLocal() as s:
+        user = s.get(User, uid)
+        balance = (user.balance if user else 0) or 0
+    lines = _wallet_tx_lines(uid)
+    out = f"💳 <b>کیف پول</b>\n💰 موجودی: <b>{balance:,}</b> تومان\n"
+    try:
+        _act, _first = _lot_stats(uid)
+        if _act > 0:
+            out += f"🎁 شامل اعتبار هدیه: <b>{min(_act, balance):,}</b> تومان (تا {_wallet_iso_to_jalali(_first)[:10]})\n"
+    except Exception:  # noqa: BLE001
+        pass
+    if lines:
+        out += "\n🧾 <b>آخرین تراکنش‌ها</b>\n" + "\n".join(lines) + "\n"
+    out += "\n⚡️ <b>شارژ سریع</b> — یک مبلغ را بزن:"
+    b = InlineKeyboardButton
+    btns = []
+    for a in [x for x in charge_amounts() if x >= get_int("min_charge")][:6]:
+        _bonus, pct = charge_bonus_for(a, "direct")
+        btns.append(b(text=f"{a:,}" + (f" 🎁+{pct}٪" if pct else ""), callback_data=f"charge_{a}"))
+    rows = [btns[i : i + WALLET_AMOUNTS_PER_ROW] for i in range(0, len(btns), WALLET_AMOUNTS_PER_ROW)]
+    rows.append([b(text="✍️ مبلغ دلخواه", callback_data="charge_custom")])
+    rows.append([b(text="📜 همهٔ تراکنش‌ها", callback_data="wallet_tx_0"), b(text="🏠 منوی اصلی", callback_data="main_menu")])
+    await reply_to(target, out, InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@dp.callback_query(F.data.startswith("wallet_tx_"))
+async def wallet_tx_page(call: types.CallbackQuery):
+    await call.answer()
+    try:
+        page = max(0, int(call.data.rsplit("_", 1)[1]))
+    except ValueError:
+        page = 0
+    uid = call.from_user.id
+    with SessionLocal() as s:
+        total = _wallet_tx_query(s, uid).count()
+        rows = (
+            _wallet_tx_query(s, uid).order_by(WalletTx.id.desc())
+            .offset(page * WALLET_PAGE_SIZE).limit(WALLET_PAGE_SIZE).all()
+        )
+    pages = max(1, -(-total // WALLET_PAGE_SIZE))
+    out = f"🧾 <b>تراکنش‌های کیف پول</b> (صفحه {page + 1} از {pages})\n\n" + (
+        "\n".join(_wallet_tx_line(*r) for r in rows) if rows else "هنوز تراکنشی ثبت نشده است."
+    )
+    b = InlineKeyboardButton
+    nav = []
+    if page > 0:
+        nav.append(b(text="◀️ جدیدتر", callback_data=f"wallet_tx_{page - 1}"))
+    if (page + 1) * WALLET_PAGE_SIZE < total:
+        nav.append(b(text="قدیمی‌تر ▶️", callback_data=f"wallet_tx_{page + 1}"))
+    kb = ([nav] if nav else []) + [
+        [b(text="📦 سفارش‌ها و رسیدها", callback_data="tx_history")],
+        [b(text="⬅️ برگشت به کیف پول", callback_data="wallet_home")],
+    ]
+    await edit_or_send(call, out, InlineKeyboardMarkup(inline_keyboard=kb))
 
 
 @dp.message(KbBtn("wallet"))
 async def wallet_menu_handler(message: types.Message, state: FSMContext):
     await state.clear()
-    await _render_wallet(message)
+    await _render_wallet_home(message)
+
+
+@dp.callback_query(F.data == "wallet_home")
+async def wallet_home_callback(call: types.CallbackQuery, state: FSMContext):
+    await call.answer()
+    await state.clear()
+    await _render_wallet_home(call)
 
 
 @dp.callback_query(F.data == "wallet_menu")
@@ -2672,7 +3712,12 @@ async def process_charge_receipt_handler(message: types.Message, state: FSMConte
     amount = data.get("charge_amount", 0)
     if not amount:
         await state.clear()
-        await message.answer("درخواست منقضی شده است. لطفاً دوباره مبلغ شارژ را انتخاب کنید.")
+        await answer_retry(
+            message,
+            "درخواست شارژ منقضی شده بود؛ ولی رسیدت رو برای پشتیبانی فرستادم تا بررسی کنن. "
+            "اگه هنوز پرداخت نکردی، دوباره مبلغ شارژ رو انتخاب کن.",
+        )
+        await forward_receipt_to_staff(message, "درخواست شارژ کاربر منقضی شده بود ولی رسید فرستاد.")
         return
 
     user_id = message.from_user.id
@@ -2701,8 +3746,13 @@ async def process_charge_receipt_handler(message: types.Message, state: FSMConte
         await handle_duplicate_receipt(message, dup)
         return
 
-    await state.clear()
-    await message.answer(
+    mark_receipt_ok(message)
+    try:
+        await state.clear()
+    except Exception as e:  # noqa: BLE001
+        logging.warning("post-commit cleanup failed: %s", e)
+    await answer_retry(
+        message,
         fill_text("t_charge_receipt_ok"),
         reply_markup=status_markup(req_id),
     )
@@ -2714,6 +3764,7 @@ async def process_charge_receipt_handler(message: types.Message, state: FSMConte
         + f"⏱ زمان ارسال: {get_current_jalali()}"
     )
     await notify_staff(message.bot, caption, admin_request_markup(req_id), photo=photo_id)
+    spawn(ai_check_receipt(message.bot, req_id, photo_id, int(pay_amt or amount or 0), "charge"))
 
 
 # ---------------------------------------------------------------------------
@@ -2722,7 +3773,7 @@ async def process_charge_receipt_handler(message: types.Message, state: FSMConte
 def _my_services_view(user_id):
     with SessionLocal() as s:
         configs = [
-            (c.id, c.config_name, c.expires_at, c.service_id)
+            (c.id, c.config_name, c.expires_at, c.service_id, c.config_details)
             for c in s.query(UserConfig).filter(UserConfig.user_id == user_id).all()
         ]
     if not configs:
@@ -2734,30 +3785,48 @@ def _my_services_view(user_id):
         )
 
     remind = get_int("reminder_days")
+    badges_on = get_bool("svc_badges_on")
     buttons, renew_rows = [], []
-    for cfg_id, name, exp, sid in configs:
-        suffix, icon, soon = "", "🌐", False
-        if exp:
-            try:
-                left = (date.fromisoformat(exp) - today_iran()).days
-                suffix = f" ({left} روز)" if left >= 0 else " (منقضی)"
-                soon = left <= remind
-            except ValueError:
-                pass
-        if soon:
-            icon = "⚠️"
-        buttons.append(InlineKeyboardButton(text=f"{icon} {name}{suffix}", callback_data=f"view_cfg_{cfg_id}"))
+    for cfg_id, name, exp, sid, details in configs:
+        left = _days_left(exp)
+        soon = left is not None and left <= remind
+        if badges_on:
+            em, pct = svc_status(left, cached_usage(details))
+            parts = []
+            if left is not None:
+                parts.append(f"{left} روز" if left >= 0 else "منقضی")
+            if pct is not None:
+                parts.append(f"{pct}٪")
+            tail = (" · " + " · ".join(parts)) if parts else ""
+            label = _fit_label(f"{em} {name or ''}", tail)
+            soon = soon or em != "🟢"
+        else:
+            suffix = ((f" ({left} روز)" if left >= 0 else " (منقضی)") if left is not None else "")
+            label = _fit_label(f"{'⚠️' if soon else '🌐'} {name or ''}", suffix)
+        buttons.append(InlineKeyboardButton(text=label, callback_data=f"view_cfg_{cfg_id}"))
         if soon and sid:
             renew_rows.append(
-                [InlineKeyboardButton(text=f"🔄 تمدید سریع: {name}"[:60], callback_data=f"renew_{cfg_id}")]
+                [InlineKeyboardButton(text=f"🔄 تمدید سریع: {name or ''}"[:60], callback_data=f"renew_{cfg_id}")]
             )
-    rows = [buttons[i : i + 2] for i in range(0, len(buttons), 2)]
+    per = 1 if badges_on else 2
+    rows = [buttons[i : i + per] for i in range(0, len(buttons), per)]
     rows.extend(renew_rows)
+    fin_cnt = sum(1 for _i, _n, _e, _s, _d in configs if _svc_finished_reason(_e, cached_usage(_d)))
+    if fin_cnt:
+        rows.append([InlineKeyboardButton(text=f"🗑 حذف سرویس‌های تمام‌شده ({fin_cnt})", callback_data="ucda")])
+    if get_bool("glance_on") and len(configs) >= 2:
+        rows.append([InlineKeyboardButton(text="🧭 همه‌ی سرویس‌ها در یک نگاه", callback_data="svc_glance")])
+    wa = webapp_url()
+    if wa:
+        try:
+            rows.append([InlineKeyboardButton(text="📱 داشبورد زنده (مینی‌اپ)", web_app=WebAppInfo(url=wa))])
+        except Exception as e:  # noqa: BLE001
+            logging.info("webapp button failed: %s", e)
     rows.append([InlineKeyboardButton(text="🏠 بازگشت به منوی اصلی", callback_data="main_menu")])
-    return (
-        "📦 <b>سرویس‌های تو</b> (برای دیدن جزئیات و لینک، روی سرویس بزن 👇):",
-        InlineKeyboardMarkup(inline_keyboard=rows),
-    )
+    head = "📦 <b>سرویس‌های تو</b> (برای دیدن جزئیات و لینک، روی سرویس بزن 👇)"
+    if badges_on:
+        head += "\n🟢 فعال   🟡 نزدیک پایان   🔴 تمام‌شده"
+    return head, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 @dp.message(KbBtn("my"))
@@ -2777,7 +3846,10 @@ async def my_services_callback_handler(call: types.CallbackQuery, state: FSMCont
 
 @dp.callback_query(F.data.startswith("view_cfg_"))
 async def view_config_detail_handler(call: types.CallbackQuery):
-    cfg_id = int(call.data.split("_")[2])
+    await _render_cfg_detail(call, int(call.data.split("_")[2]))
+
+
+async def _render_cfg_detail(call, cfg_id, answered=False):
     with SessionLocal() as s:
         cfg = s.get(UserConfig, cfg_id)
         if cfg is None or cfg.user_id != call.from_user.id:
@@ -2785,15 +3857,20 @@ async def view_config_detail_handler(call: types.CallbackQuery):
             return
         name, details, exp, sid = cfg.config_name, cfg.config_details, cfg.expires_at, cfg.service_id
 
-    await call.answer()
+    if not answered:
+        await call.answer()
+    _BAR_THEME.set(user_bar_theme(call.from_user.id))
     usage = None
     sub = find_sub_url(details) if get_bool("usage_on") else None
     if sub:
+        await send_typing(call.bot, call.from_user.id)
         usage = await fetch_usage(sub, timeout=6)
-        if usage.get("ok") and usage.get("has_info") and get_bool("usage_sync_expiry_on"):
-            new_exp = sync_real_expiry(cfg_id, usage)
-            if new_exp:
-                exp = new_exp
+        if usage.get("ok") and usage.get("has_info"):
+            usage_hist_record(cfg_id, usage)
+            if get_bool("usage_sync_expiry_on"):
+                new_exp = sync_real_expiry(cfg_id, usage)
+                if new_exp:
+                    exp = new_exp
 
     out = f"📦 <b>{esc(name or '')}</b>\n"
     left = None
@@ -2813,7 +3890,10 @@ async def view_config_detail_handler(call: types.CallbackQuery):
             status = "🟢 فعال"
         total = max(30, left)
         filled = 0 if left <= 0 else max(1, round(10 * min(left, total) / total))
-        out += f"{status}\n{'▰' * filled}{'▱' * (10 - filled)}\n"
+        if get_bool("bars_on"):
+            out += f"{status}\n⏳ زمان باقی‌مانده\n{color_bar(100 * max(left, 0) / total, 'left')}\n"
+        else:
+            out += f"{status}\n{'▰' * filled}{'▱' * (10 - filled)}\n"
         if left >= 0:
             out += f"⏳ {left} روز مانده | 📅 پایان: {jalali_from_iso(exp)}\n"
         else:
@@ -2821,13 +3901,239 @@ async def view_config_detail_handler(call: types.CallbackQuery):
     ul = usage_lines(usage)
     if ul:
         out += "\n" + ul
+    spark = usage_spark_text(cfg_id)
+    if spark:
+        out += "\n" + spark
+    if get_bool("autorenew_on") and sid:
+        out += "\n♻️ تمدید خودکار: " + ("🟢 روشن" if get_setting(f"autorenew_{cfg_id}") == "1" else "⚪ خاموش") + "\n"
     out += f"\n🔗 <b>ساب‌لینک / کانفیگ</b> (برای کپی، روی متن بزن):\n<code>{esc((details or '')[:3000])}</code>"
     udesc = get_setting(f"cudesc_{cfg_id}").strip()
     if udesc:
         out += f"\n{esc(udesc[:500])}"
-    ctx = {"id": cfg_id, "sid": sid, "has_link": bool(LINK_RE.search(details or ""))}
-    rows = ub_build_rows("svc", call.from_user.id, ctx)
-    await edit_or_send(call, out, InlineKeyboardMarkup(inline_keyboard=rows))
+    link = (sub or find_sub_url(details or "") or (details or "").strip())
+    ctx = {
+        "id": cfg_id, "sid": sid, "has_link": bool(LINK_RE.search(details or "")),
+        "copy_text": link if 0 < len(link) <= 256 else "",
+        "wg": bool(get_setting(f"wgf_{cfg_id}")),
+    }
+    fin = _svc_finished_reason(exp, usage)
+    rows = _with_del_row(ub_build_rows("svc", call.from_user.id, ctx), cfg_id, fin)
+    try:
+        await edit_or_send(call, out, InlineKeyboardMarkup(inline_keyboard=rows))
+    except Exception as e:  # noqa: BLE001
+        # اگر دکمه‌ی کپی واقعی/تم/... از سمت تلگرام رد شد، بدون دکمه‌ی کپی واقعی دوباره می‌فرستیم
+        logging.warning("cfg detail send failed (%s); retrying with plain buttons", e)
+        ctx["copy_text"] = ""
+        rows = _with_del_row(ub_build_rows("svc", call.from_user.id, ctx), cfg_id, fin)
+        await edit_or_send(call, out, InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+# ---------------------------------------------------------------------------
+# حذف سرویس تمام‌شده (زمان یا حجم) توسط خود کاربر
+# فقط سرویسِ خودِ کاربر و فقط وقتی «واقعاً» تمام شده؛ قبل از حذف دوباره (تازه) بررسی می‌شود.
+# ---------------------------------------------------------------------------
+def _svc_finished_reason(exp, usage):
+    """'time' اگر تاریخ پایان گذشته، 'volume' اگر حجم تمام شده، وگرنه None (همان معیار 🔴 در لیست/جزئیات)."""
+    left = _days_left(exp)
+    if left is not None and left < 0:
+        return "time"
+    if usage_is_finished(usage):
+        return "volume"
+    return None
+
+
+def _with_del_row(rows, cfg_id, fin):
+    rows = list(rows)
+    if fin:
+        rows.insert(max(0, len(rows) - 2), [InlineKeyboardButton(text="🗑 حذف این سرویس (تمام‌شده)", callback_data=f"ucd_{cfg_id}")])
+    return rows
+
+
+async def _cfg_finished_now(exp, details):
+    """بررسی تازه: تاریخ؛ و اگر لازم بود مصرف را همین حالا از ساب‌لینک می‌خواند. خطای شبکه = «تمام‌شده نیست» (امن)."""
+    r = _svc_finished_reason(exp, None)
+    if r:
+        return r
+    sub = find_sub_url(details or "")
+    if sub:
+        try:
+            u = await fetch_usage(sub, force=True, timeout=6)
+        except Exception:  # noqa: BLE001
+            return None
+        if usage_is_finished(u):
+            return "volume"
+    return None
+
+
+def _usage_snap_load():
+    try:
+        d = json.loads(get_setting("usage_snap") or "{}")
+        return d if isinstance(d, dict) else {}
+    except ValueError:
+        return {}
+
+
+def _usage_snap_save(results):
+    """آخرین مصرف/حجم خوانده‌شده‌ی هر ساب‌لینک را ذخیره می‌کند تا بعد از ری‌استارت هم لیست‌ها «؟» نشان ندهند."""
+    try:
+        snap = _usage_snap_load()
+        now = int(time.time())
+        for t, u in results:
+            if u.get("ok") and u.get("has_info") and u.get("total", 0) > 0:
+                snap[str(t[0])] = [int(u["used"]), int(u["total"]), now]
+        with SessionLocal() as s:
+            ids = {str(i) for (i,) in s.query(UserConfig.id).all()}
+        snap = {k: v for k, v in snap.items() if k in ids}
+        set_setting("usage_snap", json.dumps(snap))
+    except Exception as e:  # noqa: BLE001
+        logging.warning("usage snapshot save failed: %s", e)
+
+
+def _cfg_del_entries():
+    try:
+        raw = json.loads(get_setting("cfg_del_log") or "[]")
+    except ValueError:
+        return []
+    out = []
+    for r in raw if isinstance(raw, list) else []:
+        if isinstance(r, list) and len(r) == 3:
+            out.append(r)
+    return out
+
+
+def _cfg_del_record(reason, n=1):
+    """هر حذف کانفیگ با علتش (auto / admin / user) ثبت می‌شود تا هشدار «کاهش ناگهانی» بتواند حذف‌های شناخته‌شده را کم کند."""
+    try:
+        now = time.time()
+        rows = [r for r in _cfg_del_entries() if now - float(r[0]) < 14 * 86400]
+        rows.append([now, reason, int(n)])
+        set_setting("cfg_del_log", json.dumps(rows[-3000:]))
+    except Exception as e:  # noqa: BLE001
+        logging.warning("cfg delete record failed: %s", e)
+
+
+def _cfg_delete_cleanup(cfg_id, reason="user"):
+    for k in (f"cdesc_{cfg_id}", f"cudesc_{cfg_id}", f"autorenew_{cfg_id}", f"adv_{cfg_id}", f"adw_{cfg_id}", f"cdays_{cfg_id}"):
+        if get_setting(k):
+            set_setting(k, "")
+    _cfg_del_record(reason)
+
+
+_FIN_TXT = {"time": "⏳ زمانش تمام شده", "volume": "📉 حجمش تمام شده"}
+
+
+@dp.callback_query(F.data.regexp(r"^ucd_\d+$"))
+async def user_cfg_delete_ask(call: types.CallbackQuery):
+    cfg_id = int(call.data.split("_")[1])
+    with SessionLocal() as s:
+        cfg = s.get(UserConfig, cfg_id)
+        if cfg is None or cfg.user_id != call.from_user.id:
+            await call.answer("سرویس یافت نشد.", show_alert=True)
+            return
+        name, exp, details = cfg.config_name, cfg.expires_at, cfg.config_details
+    why = await _cfg_finished_now(exp, details)
+    if not why:
+        await call.answer("این سرویس هنوز تمام نشده؛ فقط سرویس‌های تمام‌شده قابل حذف‌اند.", show_alert=True)
+        return
+    await call.answer()
+    b = InlineKeyboardButton
+    markup = InlineKeyboardMarkup(inline_keyboard=[
+        [b(text="🗑 بله، حذف شود", callback_data=f"ucdy_{cfg_id}")],
+        [b(text="↩️ انصراف", callback_data=f"view_cfg_{cfg_id}")],
+    ])
+    await edit_or_send(
+        call,
+        f"🗑 <b>حذف سرویس «{esc(name or '')}»</b>\n{_FIN_TXT[why]}.\n\n"
+        "با حذف، این سرویس و لینکش از لیست «سرویس‌های من» پاک می‌شود و برگشت‌پذیر نیست.\n"
+        "اگر می‌خواهی ادامه‌اش بدهی، به‌جای حذف از دکمهٔ تمدید استفاده کن.",
+        markup,
+    )
+
+
+@dp.callback_query(F.data.regexp(r"^ucdy_\d+$"))
+async def user_cfg_delete_do(call: types.CallbackQuery, state: FSMContext):
+    cfg_id = int(call.data.split("_")[1])
+    with SessionLocal() as s:
+        cfg = s.get(UserConfig, cfg_id)
+        if cfg is None or cfg.user_id != call.from_user.id:
+            await call.answer("این سرویس قبلاً حذف شده یا یافت نشد.", show_alert=True)
+            out, markup = _my_services_view(call.from_user.id)
+            await edit_or_send(call, out, markup)
+            return
+        exp, details = cfg.expires_at, cfg.config_details
+    why = await _cfg_finished_now(exp, details)  # دوباره، درست قبل از حذف (مثلاً بین تأیید و کلیک تمدید شده باشد)
+    if not why:
+        await call.answer("این سرویس دیگر تمام‌شده نیست؛ حذف انجام نشد.", show_alert=True)
+        await _render_cfg_detail(call, cfg_id, answered=True)
+        return
+    with SessionLocal() as s:
+        cfg = s.get(UserConfig, cfg_id)
+        if cfg is not None and cfg.user_id == call.from_user.id:
+            s.delete(cfg)
+            s.commit()
+    _cfg_delete_cleanup(cfg_id)
+    logging.info("user %s deleted finished service %s (%s)", call.from_user.id, cfg_id, why)
+    await call.answer("✅ سرویس حذف شد.", show_alert=True)
+    out, markup = _my_services_view(call.from_user.id)
+    await edit_or_send(call, out, markup)
+
+
+async def _user_finished_cfgs(user_id, fresh):
+    """[(id, name, why)] سرویس‌های تمام‌شدهٔ کاربر. fresh=False: با کش؛ fresh=True: مصرفِ مشکوک‌ها را تازه می‌خواند."""
+    with SessionLocal() as s:
+        cfgs = [(c.id, c.config_name, c.expires_at, c.config_details) for c in s.query(UserConfig).filter(UserConfig.user_id == user_id).all()]
+    out = []
+    for cid, name, exp, details in cfgs[:60]:
+        why = _svc_finished_reason(exp, cached_usage(details))
+        if why and fresh and why == "volume":
+            why = await _cfg_finished_now(exp, details)
+        if why:
+            out.append((cid, name, why))
+    return out
+
+
+@dp.callback_query(F.data == "ucda")
+async def user_cfg_delete_all_ask(call: types.CallbackQuery):
+    items = await _user_finished_cfgs(call.from_user.id, fresh=False)
+    if not items:
+        await call.answer("سرویس تمام‌شده‌ای برای حذف نیست.", show_alert=True)
+        out, markup = _my_services_view(call.from_user.id)
+        await edit_or_send(call, out, markup)
+        return
+    await call.answer()
+    lines = "\n".join(f"• {esc(n or '')} — {_FIN_TXT[w]}" for _i, n, w in items[:20])
+    more = f"\n… و {len(items) - 20} مورد دیگر" if len(items) > 20 else ""
+    b = InlineKeyboardButton
+    markup = InlineKeyboardMarkup(inline_keyboard=[
+        [b(text=f"🗑 حذف {len(items)} سرویس تمام‌شده", callback_data="ucdz")],
+        [b(text="↩️ انصراف", callback_data="my_services_callback")],
+    ])
+    await edit_or_send(
+        call,
+        f"🗑 <b>حذف سرویس‌های تمام‌شده</b>\n\n{lines}{more}\n\n"
+        "این سرویس‌ها از «سرویس‌های من» پاک می‌شوند و برگشت‌پذیر نیست. (قبل از حذف، وضعیت هرکدام دوباره بررسی می‌شود.)",
+        markup,
+    )
+
+
+@dp.callback_query(F.data == "ucdz")
+async def user_cfg_delete_all_do(call: types.CallbackQuery):
+    await call.answer("در حال بررسی و حذف…")
+    items = await _user_finished_cfgs(call.from_user.id, fresh=True)
+    removed = 0
+    for cid, _n, _w in items:
+        with SessionLocal() as s:
+            cfg = s.get(UserConfig, cid)
+            if cfg is not None and cfg.user_id == call.from_user.id:
+                s.delete(cfg)
+                s.commit()
+                removed += 1
+            else:
+                continue
+        _cfg_delete_cleanup(cid)
+    logging.info("user %s bulk-deleted %s finished services", call.from_user.id, removed)
+    out, markup = _my_services_view(call.from_user.id)
+    await edit_or_send(call, (f"✅ {removed} سرویس تمام‌شده حذف شد.\n\n" if removed else "سرویس تمام‌شده‌ای برای حذف پیدا نشد.\n\n") + out, markup)
 
 
 # ---------------------------------------------------------------------------
@@ -2837,8 +4143,9 @@ def _account_view(user_id):
     with SessionLocal() as s:
         user = s.get(User, user_id)
         balance = (user.balance if user else 0) or 0
-        count = (user.purchase_count_current_month if user else 0) or 0
-        has_monthly = bool(user and user.has_monthly_discount)
+        _same_m = bool(user and user.last_purchase_month == jalali_today().strftime("%Y/%m"))  # #18
+        count = (user.purchase_count_current_month if (user and _same_m) else 0) or 0
+        has_monthly = bool(user and user.has_monthly_discount and _same_m)
         joined_txt = jalali_join_text(user.joined_at, user.joined_iso) if user else "نامشخص"
         active_count = s.query(func.count(UserConfig.id)).filter(UserConfig.user_id == user_id).scalar()
 
@@ -2884,15 +4191,16 @@ TYPE_LABELS = {"buy": "خرید", "renew": "تمدید", "charge": "شارژ", "
 def render_history(user_id, limit=15):
     with SessionLocal() as s:
         reqs = [
-            (r.id, r.req_type, r.plan_name, r.status, r.created_at, r.price or 0)
+            (r.id, r.req_type, r.plan_name, r.status, r.created_at, r.price or 0, r.reject_reason)
             for r in s.query(Request).filter(Request.user_id == user_id).order_by(Request.id.desc()).limit(limit).all()
         ]
     lines = []
-    for req_id, rtype, plan, status, created, price in reqs:
+    for req_id, rtype, plan, status, created, price, why in reqs:
         emoji = {"answered": "✅", "rejected": "❌"}.get(status, "⏳")
+        why_line = f"\n✍️ دلیل رد: {esc(why[:200])}" if (status == "rejected" and why) else ""
         lines.append(
             f"🔹 #{req_id} | {TYPE_LABELS.get(rtype, rtype or '')} | {esc(plan or '')} | {price:,} | {emoji}\n"
-            f"⏱ {created}\n-----------------------------------"
+            f"⏱ {created}{why_line}\n-----------------------------------"
         )
     return lines
 
@@ -2928,12 +4236,15 @@ async def order_status_handler(call: types.CallbackQuery):
             await call.answer("سفارش یافت نشد.", show_alert=True)
             return
         status, plan, created, rtype = r.status, r.plan_name, r.created_at, r.req_type
+        why = r.reject_reason or ""
     await call.answer()
     pending = status not in ("answered", "rejected")
     if status == "answered":
         line = "✅ انجام شد"
     elif status == "rejected":
-        line = "❌ رد شد؛ در صورت نیاز از بخش پشتیبانی پیگیری کنید"
+        line = "😔 رد شد؛ در صورت نیاز از بخش پشتیبانی پیگیری کنید"
+        if why:
+            line += f"\n✍️ پیام ادمین: {esc(why[:300])}"
     else:
         line = "⏳ در انتظار بررسی"
     out = (
@@ -2958,8 +4269,26 @@ async def trial_request_handler(call: types.CallbackQuery):
     if not get_bool("trial_on"):
         await call.answer("سرویس تست فعلاً غیرفعال است.", show_alert=True)
         return
+    if get_bool("trial_need_channel") and get_setting("force_join_channel").strip():
+        with SessionLocal() as s:
+            _u = s.get(User, uid)
+            eligible = bool(_u) and not _u.trial_used and bool(_u.is_new_user)
+        if eligible and not await is_channel_member(call.bot, uid, use_cache=False):
+            await call.answer()
+            _b = InlineKeyboardButton
+            _rows = []
+            _url = _gift_channel_url()
+            if _url:
+                _rows.append([_b(text="📢 عضویت در کانال", url=_url)])
+            _rows.append([_b(text="✅ عضو شدم، دریافت سرویس تست", callback_data="trial_request")])
+            await edit_or_send(
+                call,
+                "🎁 برای دریافت <b>سرویس تست رایگان</b> ابتدا در کانال ما عضو شوید و بعد دکمهٔ «عضو شدم» را بزنید.",
+                InlineKeyboardMarkup(inline_keyboard=_rows),
+            )
+            return
     with SessionLocal() as s:
-        user = get_or_create_user(s, uid)
+        user = get_or_create_user(s, uid, lock=True)  # دابل‌کلیک دو درخواست تست نمی‌سازد
         if user.trial_used or not user.is_new_user:
             await call.answer("سرویس تست فقط یک‌بار و برای کاربران بدون خرید فعال است.", show_alert=True)
             return
@@ -2974,7 +4303,13 @@ async def trial_request_handler(call: types.CallbackQuery):
         req_id = req.id
         s.commit()
     await call.answer()
-    await edit_or_send(call, "🎁 درخواست سرویس تست شما ثبت شد.\n\n" + pending_notice(), status_markup(req_id))
+    try:
+        _t_base = "🎁 درخواست سرویس تست شما ثبت شد.\n\n" + pending_notice()
+        await edit_or_send(call, _t_base, status_markup(req_id))
+        live_register(req_id, call.message, _t_base)
+        spawn(live_progress(call.bot, req_id))
+    except Exception as e:  # noqa: BLE001
+        logging.warning("trial confirm message failed: %s", e)
     await notify_staff(
         call.bot,
         f"🎁 درخواست سرویس تست (کد #{req_id})\n👤 کاربر: {user_label(call.from_user)} ({uid})\n"
@@ -3019,10 +4354,28 @@ async def referral_menu_handler(call: types.CallbackQuery):
         share_text = "با لینک من در Swan VPN ثبت‌نام کن و سرویس بگیر 🎁"
         share_url = f"https://t.me/share/url?url={quote(link, safe='')}&text={quote(share_text, safe='')}"
         rows.append([b(text="📤 ارسال برای دوستان", url=share_url)])
+        rows.append([b(text="📋 متن آمادهٔ دعوت (برای فوروارد)", callback_data="ref_invite_text")])
     if get_bool("club_on"):
         rows.append([b(text="🏆 باشگاه مشتریان", callback_data="club_menu")])
     rows.append([b(text="🏠 بازگشت به منوی اصلی", callback_data="main_menu")])
     await edit_or_send(call, out, InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@dp.callback_query(F.data == "ref_invite_text")
+async def ref_invite_text_handler(call: types.CallbackQuery):
+    """متن آمادهٔ دعوت را با لینک اختصاصی خود کاربر می‌فرستد تا فوروارد یا کپی کند."""
+    await call.answer()
+    if not get_bool("referral_on") or not BOT_USERNAME:
+        return
+    link = f"https://t.me/{BOT_USERNAME}?start=ref_{call.from_user.id}"
+    tpl = (get_setting("ref_invite_text") or "").strip() or DEFAULTS["ref_invite_text"]
+    body = esc(tpl)
+    body = body.replace("{link}", link) if "{link}" in body else body + "\n" + link
+    await call.bot.send_message(chat_id=call.from_user.id, text=body)
+    await call.bot.send_message(
+        chat_id=call.from_user.id,
+        text="☝️ پیام بالا را برای دوستانت فوروارد کن (یا کپی کن). هر کس با لینک تو وارد شود و خرید کند، پاداشش به تو می‌رسد.",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -3157,6 +4510,7 @@ async def ticket_text_received(message: types.Message, state: FSMContext):
             ]
         ]
         + canned_rows(tid)
+        + ai_draft_rows(tid)
     )
     header = f"🎫 تیکت #{tid} از {user_label(message.from_user)} ({message.from_user.id}):\n\n"
     for cid in staff_ids():
@@ -3169,6 +4523,14 @@ async def ticket_text_received(message: types.Message, state: FSMContext):
 # ---------------------------------------------------------------------------
 # پنل ادمین: ورود
 # ---------------------------------------------------------------------------
+@dp.message(F.text == BTN_ADMIN_KB, MainAdmin())
+async def kb_admin_message(message: types.Message, state: FSMContext):
+    await state.clear()
+    await message.answer(
+        admin_dashboard_text(message.from_user.id), reply_markup=get_admin_main_keyboard(message.from_user.id)
+    )
+
+
 @dp.message(Command("admin"), Staff())
 async def admin_panel_cmd(message: types.Message, state: FSMContext):
     await state.clear()
@@ -3181,6 +4543,10 @@ async def admin_panel_cmd(message: types.Message, state: FSMContext):
 async def admin_home_callback(call: types.CallbackQuery, state: FSMContext):
     await call.answer()
     await state.clear()
+    lv_clear_origin(call.from_user.id)
+    _ASV_CTX.pop(call.from_user.id, None)
+    for _k in [k for k in _ADM_PG if k[0] == call.from_user.id]:
+        _ADM_PG.pop(_k, None)
     markup = get_admin_main_keyboard(call.from_user.id)
     dash = admin_dashboard_text(call.from_user.id)
     try:
@@ -3192,55 +4558,233 @@ async def admin_home_callback(call: types.CallbackQuery, state: FSMContext):
 # ---------------------------------------------------------------------------
 # پنل ادمین: صف درخواست‌ها
 # ---------------------------------------------------------------------------
-@dp.callback_query(F.data == "admin_unanswered", Staff())
+_ADM_PG = {}  # (admin_id, kind) -> آخرین صفحه‌ی بازشده (برای برگشت مرحله‌به‌مرحله)
+_ASV_CTX = {}  # admin_id -> (cfg_id, ts): جزئیات سرویس از «سرویس‌های فعال» باز شده
+_PG = 30  # تعداد آیتم در هر صفحه (۵ ردیف ۶تایی)
+
+
+def _short_dt(s):
+    m = re.search(r"(\d{4})/(\d{2})/(\d{2})\s*-?\s*(\d{2}):(\d{2})", s or "")
+    return f"{m.group(2)}/{m.group(3)} {m.group(4)}:{m.group(5)}" if m else (s or "")
+
+
+def _pg_pages(total):
+    return max(1, (total + _PG - 1) // _PG)
+
+
+def _pg_nav_row(prefix, page, pages):
+    if pages <= 1:
+        return None
+    b = InlineKeyboardButton
+    row = []
+    if page > 1:
+        row.append(b(text="◀️ قبلی", callback_data=f"{prefix}_p{page - 1}"))
+    row.append(b(text=f"{page}/{pages}", callback_data=f"{prefix}_p{page}"))
+    if page < pages:
+        row.append(b(text="بعدی ▶️", callback_data=f"{prefix}_p{page + 1}"))
+    return row
+
+
+def _pg_parse(data, prefix, admin_id, kind):
+    """prefix → صفحه ۱ | prefix_pN → صفحه N | prefix_b → همان صفحه‌ی قبلی (برگشت از جزئیات)."""
+    tail = data[len(prefix):]
+    if tail.startswith("_p") and tail[2:].isdigit():
+        return max(1, int(tail[2:]))
+    if tail == "_b":
+        return max(1, _ADM_PG.get((admin_id, kind), 1))
+    return 1
+
+
+def _grid(buttons, per=6):
+    return [buttons[i : i + per] for i in range(0, len(buttons), per)]
+
+
+def _req_list_view(kind, page):
+    ans = kind == "ans"
+    with SessionLocal() as s:
+        q = s.query(Request)
+        q = q.filter(Request.status != "unanswered") if ans else q.filter(Request.status == "unanswered")
+        total = q.count()
+        pages = _pg_pages(total)
+        page = min(max(1, page), pages)
+        q = q.order_by(Request.id.desc() if ans else Request.id)
+        rows = [
+            (r.id, r.user_id, r.req_type, r.plan_name, r.created_at, r.status)
+            for r in q.offset((page - 1) * _PG).limit(_PG).all()
+        ]
+    return total, pages, page, rows
+
+
+async def _admin_req_list(call, kind, prefix):
+    adm = call.from_user.id
+    total, pages, page, rows = _req_list_view(kind, _pg_parse(call.data, prefix, adm, kind))
+    if not total:
+        await call.answer(
+            "درخواست پاسخ‌داده‌شده‌ای یافت نشد." if kind == "ans" else "درخواست پاسخ‌داده‌نشده‌ای وجود ندارد.",
+            show_alert=True,
+        )
+        return
+    await call.answer()
+    _ADM_PG[(adm, kind)] = page
+    head = ("🟢 <b>بررسی‌شده</b>" if kind == "ans" else "🔴 <b>در انتظار پاسخ</b>") + f" — {total} مورد · صفحه {page}/{pages}"
+    lines = []
+    for rid, uid, rtype, plan, created, status in rows:
+        mark = ("✅ " if status == "answered" else "❌ ") if kind == "ans" else ""
+        lines.append(
+            f"{mark}#{rid} | {TYPE_LABELS.get(rtype, rtype or '')} | {uid} | {esc((plan or '')[:22])} | {_short_dt(created)}"
+        )
+    out = head + "\n\n" + "\n".join(lines)
+    buttons = [InlineKeyboardButton(text=f"#{r[0]}", callback_data=f"admin_detail_{r[0]}") for r in rows]
+    kb = _grid(buttons)
+    nav = _pg_nav_row(prefix, page, pages)
+    if nav:
+        kb.append(nav)
+    kb.append([InlineKeyboardButton(text="🔙 بازگشت به پنل", callback_data="admin_home")])
+    await edit_or_send(call, out, InlineKeyboardMarkup(inline_keyboard=kb))
+
+
+@dp.callback_query(F.data.regexp(r"^admin_unanswered(_p\d+|_b)?$"), Staff())
 async def admin_unanswered_handler(call: types.CallbackQuery):
-    with SessionLocal() as s:
-        reqs = [
-            (r.id, r.user_id, r.req_type, r.plan_name, r.created_at)
-            for r in s.query(Request).filter(Request.status == "unanswered").order_by(Request.id).limit(15).all()
-        ]
-    if not reqs:
-        await call.answer("درخواست پاسخ‌داده‌نشده‌ای وجود ندارد.", show_alert=True)
-        return
-
-    await call.answer()
-    out = "🔴 <b>درخواست‌های در انتظار پاسخ:</b>\n\n"
-    keyboard = []
-    for req_id, u_id, rtype, plan, created in reqs:
-        out += (
-            f"🆔 #{req_id} | {TYPE_LABELS.get(rtype, rtype or '')} | کاربر: {u_id}\n"
-            f"📦 {esc(plan or '')} | {created}\n-----------------------------------\n"
-        )
-        keyboard.append(
-            [InlineKeyboardButton(text=f"💬 بررسی درخواست #{req_id}", callback_data=f"admin_detail_{req_id}")]
-        )
-    keyboard.append([InlineKeyboardButton(text="🔙 بازگشت به پنل", callback_data="admin_home")])
-    await edit_or_send(call, out, InlineKeyboardMarkup(inline_keyboard=keyboard))
+    await _admin_req_list(call, "un", "admin_unanswered")
 
 
-@dp.callback_query(F.data == "admin_answered", Staff())
+@dp.callback_query(F.data.regexp(r"^admin_answered(_p\d+|_b)?$"), Staff())
 async def admin_answered_handler(call: types.CallbackQuery):
-    with SessionLocal() as s:
-        reqs = [
-            (r.id, r.user_id, r.req_type, r.plan_name, r.created_at, r.answered_at)
-            for r in s.query(Request).filter(Request.status != "unanswered").order_by(Request.id.desc()).limit(10).all()
-        ]
-    if not reqs:
-        await call.answer("درخواست پاسخ‌داده‌شده‌ای یافت نشد.", show_alert=True)
-        return
+    await _admin_req_list(call, "ans", "admin_answered")
 
+
+# ---------------------------------------------------------------------------
+# پنل ادمین: سرویس‌های فعال (همه‌ی کانفیگ‌ها با وضعیت 🟢🟡🔴؛ ۳۰ تا در هر صفحه)
+# ---------------------------------------------------------------------------
+def _asv_gb(nbytes):
+    v = max(0.0, float(nbytes)) / 1024**3
+    if v >= 100:
+        return f"{v:.0f}"
+    t = f"{v:.1f}"
+    return t[:-2] if t.endswith(".0") else t
+
+
+def _asv_orig_days(cid, uid, name, exp):
+    """مدت اصلی تقریبی = فاصله‌ی آخرین خرید/تمدید تا تاریخ انقضای فعلی (اگر ادمین تاریخ را دستی تغییر داده باشد تقریبی است)."""
+    try:
+        bought, _a, last_renew, _n = _cfg_purchase_info(cid, uid, name)
+        m = re.search(r"(\d{4})/(\d{1,2})/(\d{1,2})", last_renew or bought or "")
+        if not m or not exp:
+            return None
+        start = jdatetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3))).togregorian()
+        d = (date.fromisoformat(exp) - start).days
+        return d if 0 < d <= 3650 else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _asv_view(page):
+    """(متن, کیبورد, صفحه‌ی نهایی, تعداد کل)"""
+    with SessionLocal() as s:
+        _xids = report_excluded_ids()
+        allc = [
+            (c.id, c.user_id, c.config_name, c.expires_at, c.config_details)
+            for c in s.query(UserConfig).order_by(UserConfig.id.desc()).all()
+            if c.user_id not in _xids  # سرویس کاربران «خارج از گزارش» در این لیست نمایش داده نمی‌شود
+        ]
+    total = len(allc)
+    b = InlineKeyboardButton
+    _xbtn = [b(text=f"🚫 خارج از گزارش ({len(_xids)})", callback_data="rx_menu_s")]
+    if not total:
+        return "📦 هنوز سرویسی ثبت نشده.", InlineKeyboardMarkup(inline_keyboard=[_xbtn, [b(text="🔙 بازگشت به پنل", callback_data="admin_home")]]), 1, 0
+    info = []
+    cnt = {"🟢": 0, "🟡": 0, "🔴": 0}
+    snap = _usage_snap_load()
+    for cid, uid, name, exp, det in allc:
+        left = _days_left(exp)
+        u = cached_usage(det, max_age=6 * 3600)
+        if u is None:  # حافظه‌ی موقت خالی (مثلاً بعد از ری‌استارت) ← آخرین مقدار ذخیره‌شده
+            sn = snap.get(str(cid))
+            if isinstance(sn, list) and len(sn) == 3 and time.time() - sn[2] < 24 * 3600:
+                u = {"ok": True, "has_info": True, "used": sn[0], "total": sn[1]}
+        em, _pct = svc_status(left, u)
+        cnt[em] = cnt.get(em, 0) + 1
+        info.append((cid, uid, name, exp, det, left, u, em))
+    pages = _pg_pages(total)
+    page = min(max(1, page), pages)
+    chunk = info[(page - 1) * _PG : page * _PG]
+    lines = []
+    for cid, uid, name, exp, det, left, u, em in chunk:
+        parts = [f"{em} #{cid}", f"<code>{uid}</code>", esc((name or "—")[:14])]  # آیدی با یک تپ کپی می‌شود
+        tot = int(u["total"]) if u and u.get("total") else get_int(f"utotal_{cid}")
+        if tot > 0:
+            rem = f"{_asv_gb(tot - u['used'])}" if u and u.get("ok") else "؟"
+            parts.append(f"📊 {rem}/{_asv_gb(tot)}")
+        if left is None:
+            parts.append("⏳ ؟")
+        elif left < 0:
+            parts.append("⏳ منقضی")
+        else:
+            orig = get_int(f"cdays_{cid}") or _asv_orig_days(cid, uid, name, exp)
+            parts.append(f"⏳ {left}/{orig}" if orig and orig >= left else f"⏳ {left}")
+        lines.append(" | ".join(parts))
+    out = (
+        f"📦 <b>سرویس‌ها</b> — {total} مورد · صفحه {page}/{pages}\n"
+        + f"🟢 {cnt['🟢']}  🟡 {cnt['🟡']}  🔴 {cnt['🔴']}\n"
+        + "<i>📊 گیگ (مانده/کل) · ⏳ روز (مانده/کل)</i>\n\n"
+        + "\n".join(lines)
+    )
+    buttons = [b(text=f"{em}#{cid}", callback_data=f"asv_{cid}") for cid, _u, _n, _e, _d, _l, _uu, em in chunk]
+    kb = _grid(buttons)
+    nav = _pg_nav_row("admin_svcs", page, pages)
+    if nav:
+        kb.append(nav)
+    kb.append(_xbtn)
+    kb.append([b(text="🔙 بازگشت به پنل", callback_data="admin_home")])
+    return out, InlineKeyboardMarkup(inline_keyboard=kb), page, total
+
+
+@dp.callback_query(F.data.regexp(r"^admin_svcs(_p\d+|_b)?$"), Perm("users"))
+async def admin_svcs_handler(call: types.CallbackQuery, state: FSMContext):
     await call.answer()
-    out = "🟢 <b>آخرین درخواست‌های بررسی‌شده:</b>\n\n"
-    for req_id, u_id, rtype, plan, created, answered in reqs:
-        out += (
-            f"🆔 #{req_id} | {TYPE_LABELS.get(rtype, rtype or '')} | کاربر: {u_id}\n"
-            f"📦 {esc(plan or '')}\n⏱ ثبت: {created}\n✅ بررسی: {answered}\n"
-            "-----------------------------------\n"
-        )
-    buttons = [InlineKeyboardButton(text=f"💬 #{r[0]}", callback_data=f"admin_detail_{r[0]}") for r in reqs]
-    rows = [buttons[i : i + 3] for i in range(0, len(buttons), 3)]
-    rows.append([InlineKeyboardButton(text="🔙 بازگشت به پنل", callback_data="admin_home")])
-    await edit_or_send(call, out, InlineKeyboardMarkup(inline_keyboard=rows))
+    await state.clear()
+    adm = call.from_user.id
+    _ASV_CTX.pop(adm, None)
+    lv_clear_origin(adm)
+    text_, markup, page, _total = _asv_view(_pg_parse(call.data, "admin_svcs", adm, "svc"))
+    _ADM_PG[(adm, "svc")] = page
+    await edit_or_send(call, text_, markup)
+
+
+@dp.callback_query(F.data.regexp(r"^asv_\d+$"), Perm("users"))
+async def asv_detail_handler(call: types.CallbackQuery, state: FSMContext):
+    cid = int(call.data.split("_")[1])
+    with SessionLocal() as s:
+        cfg = s.get(UserConfig, cid)
+        uid = cfg.user_id if cfg is not None else None
+    if uid is None:
+        await call.answer("این سرویس دیگر وجود ندارد.", show_alert=True)
+        return
+    await call.answer("در حال بررسی…")
+    await state.clear()
+    _ASV_CTX[call.from_user.id] = (cid, time.time())
+    await _render_user_config(call, cid, uid)
+
+
+@dp.callback_query(F.data.regexp(r"^asu_\d+_\d+$"), Perm("users"))
+async def asv_open_user_handler(call: types.CallbackQuery, state: FSMContext):
+    await call.answer()
+    await state.clear()
+    _, cid, uid = call.data.split("_")
+    back = f"asv_{cid}"
+    _lv_origin[call.from_user.id] = (int(uid), back, time.time())
+    await _render_user_management(call, int(uid), back=back)
+
+
+@dp.callback_query(F.data.regexp(r"^adur_\d+_\d+$"), Perm("users"))
+async def admin_req_open_user(call: types.CallbackQuery, state: FSMContext):
+    """از جزئیات درخواست، مدیریت همان کاربر را باز می‌کند؛ دکمهٔ برگشت به همان جزئیات درخواست برمی‌گردد."""
+    await call.answer()
+    await state.clear()
+    _, rid, uid = call.data.split("_")
+    back = f"admin_detail_{rid}"
+    _lv_origin[call.from_user.id] = (int(uid), back, time.time())
+    await _render_user_management(call, int(uid), back=back)
 
 
 @dp.callback_query(F.data.startswith("admin_detail_"), Staff())
@@ -3273,17 +4817,19 @@ async def admin_detail_handler(call: types.CallbackQuery):
         out += f"✅ زمان بررسی: {answered}\n"
 
     b = InlineKeyboardButton
-    back_cb = "admin_unanswered" if status == "unanswered" else "admin_answered"
+    back_cb = "admin_unanswered_b" if status == "unanswered" else "admin_answered_b"
     keyboard = [
         [b(text="⬅️ بازگشت به لیست", callback_data=back_cb)],
         [b(text="🏠 پنل اصلی", callback_data="admin_home")],
     ]
+    if has_perm(call.from_user.id, "users"):
+        keyboard.insert(0, [b(text="👤 مدیریت این کاربر", callback_data=f"adur_{req_id}_{u_id}")])
     if status == "unanswered":
         keyboard.insert(
             0,
             [
-                b(text="✅ تایید", callback_data=f"admin_confirm_{req_id}"),
-                b(text="❌ رد درخواست", callback_data=f"admin_reject_{req_id}"),
+                sbtn("✅ تایید", "success", callback_data=f"admin_confirm_{req_id}"),
+                sbtn("❌ رد درخواست", "danger", callback_data=f"admin_reject_{req_id}"),
             ],
         )
     markup = InlineKeyboardMarkup(inline_keyboard=keyboard)
@@ -3292,8 +4838,8 @@ async def admin_detail_handler(call: types.CallbackQuery):
         if receipt_id and receipt_id != "None":
             try:
                 await call.message.delete()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as _err:  # noqa: BLE001
+                logging.debug("silenced error in admin_detail_handler (line 3689): %s", _err)
             await call.bot.send_photo(chat_id=call.message.chat.id, photo=receipt_id, caption=out, reply_markup=markup)
         else:
             await edit_or_send(call, out, markup)
@@ -3301,9 +4847,59 @@ async def admin_detail_handler(call: types.CallbackQuery):
         logging.error("Error showing request details: %s", e)
 
 
-def register_purchase(s, user_id, price=0):
+_CLUB_NOTICE = {}  # user_id -> مبلغ کش‌بک فوری باشگاه (برای اعلان بعد از خرید)
+
+
+def _club_cash_amount(earn, tier_key=None):
+    """مبلغ کش‌بک (تومان) برای امتیاز کسب‌شده: ارزش امتیاز × (۱ + درصد اضافهٔ سطح) و سقف هر خرید."""
+    value = get_int("club_point_value")
+    if value <= 0 or earn <= 0:
+        return 0
+    credit = earn * value
+    if tier_key and get_bool("loyalty_on"):
+        credit = credit * (100 + get_int(f"club_extra_{tier_key}")) // 100
+    cap = get_int("club_cashback_max")
+    return min(credit, cap) if cap > 0 else credit
+
+
+def _club_award(s, user, earn, tier_key=None):
+    """امتیاز باشگاه: یا فوراً به اعتبار کیف پول تبدیل می‌شود (کش‌بک خودکار) یا مثل قبل به امتیاز اضافه می‌شود."""
+    if get_bool("club_instant_cash") and get_int("club_point_value") > 0:
+        credit = _club_cash_amount(earn, tier_key)
+        b0 = user.balance or 0
+        user.balance = min(MAX_BALANCE, b0 + credit)
+        got = user.balance - b0
+        if got > 0:
+            wlog(s, user.user_id, b0, user.balance, "club_redeem", earn)
+            _CLUB_NOTICE[user.user_id] = _CLUB_NOTICE.get(user.user_id, 0) + got
+        return
+    user.points = (user.points or 0) + earn
+
+
+def cashback_hint(user_id, price):
+    """خط «با این خرید X تومان کش‌بک می‌گیری» برای صفحهٔ پرداخت."""
+    try:
+        if not (get_bool("club_on") and get_bool("club_instant_cash")):
+            return ""
+        earn = club_points_for(price)
+        if earn <= 0:
+            return ""
+        tier_key = None
+        with SessionLocal() as s_:
+            u = s_.get(User, user_id)
+            if u is not None and get_bool("loyalty_on"):
+                same = u.last_purchase_month == jalali_today().strftime("%Y/%m")
+                t = tier_for_count(((u.purchase_count_current_month or 0) if same else 0) + 1)
+                tier_key = t[0] if t else None
+        amt = _club_cash_amount(earn, tier_key)
+        return f"🎁 با این خرید <b>{amt:,}</b> تومان کش‌بک به کیف پولت برمی‌گردد\n" if amt > 0 else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def register_purchase(s, user_id, price=0, paid_wallet=False):
     """شمارنده خرید/وفاداری/امتیاز/دعوت را به‌روز می‌کند. (پیام وفاداری؟, (آیدی معرف, مبلغ, پله‌ها) | None)"""
-    user = get_or_create_user(s, user_id)
+    user = get_or_create_user(s, user_id, lock=True)  # جلوگیری از پاداش دعوت دوبل با دو تأیید همزمان
     current_month = jalali_today().strftime("%Y/%m")
     was_new = bool(user.is_new_user)
     count = user.purchase_count_current_month or 0
@@ -3321,11 +4917,14 @@ def register_purchase(s, user_id, price=0):
             monthly_notif = new_tier
 
     earn = club_points_for(price)
-    if earn:
-        user.points = (user.points or 0) + earn
+    if earn and not (paid_wallet and get_bool("club_skip_wallet")):
+        _club_award(s, user, earn, new_tier[0] if new_tier else None)
 
     reward = None
-    if was_new and user.referred_by and not user.referral_rewarded and get_bool("referral_on"):
+    if (
+        was_new and user.referred_by and not user.referral_rewarded and get_bool("referral_on")
+        and (price or 0) >= get_int("referral_min_purchase")
+    ):
         amount = get_int("referral_reward")
         ref = s.get(User, user.referred_by, with_for_update=True)
         if ref is not None and (amount > 0 or get_bool("ref_tiers_on")):
@@ -3341,11 +4940,21 @@ def register_purchase(s, user_id, price=0):
                 user.balance = min(MAX_BALANCE, _b1 + inv)
                 wlog(s, user_id, _b1, user.balance, "invitee_reward", ref.user_id)
                 _INVITEE_NOTICE[user_id] = inv
+    try:
+        agent_commission(s, user, price)
+    except Exception as e:  # noqa: BLE001
+        logging.warning("agent commission failed: %s", e)
     return monthly_notif, reward
 
 
 async def post_purchase_notifications(bot, user_id, monthly_notif, reward):
     inv_amount = _INVITEE_NOTICE.pop(user_id, 0)
+    _cb = _CLUB_NOTICE.pop(user_id, 0)
+    if _cb:
+        await gsend(bot, user_id, f"🎉 <b>کش‌بک باشگاه!</b>\nبابت این خرید، {_cb:,} تومان اعتبار به کیف پولت اضافه شد و برای خرید بعدی آماده است.\n" + expiry_note("club_redeem"))
+    _ag = _AGENT_NOTICE.pop(user_id, None)
+    if _ag:
+        await gsend(bot, _ag[0], f"💼 کمیسیون نمایندگی: {_ag[1]:,} تومان بابت خرید یکی از زیرمجموعه‌هات به کیف پولت اضافه شد.")
     if inv_amount:
         await gsend(bot, user_id, f"🎁 هدیهٔ دعوت: {inv_amount:,} تومان به کیف پولت اضافه شد. ممنون که با دعوت دوستت اومدی!")
     if monthly_notif:
@@ -3355,8 +4964,8 @@ async def post_purchase_notifications(bot, user_id, monthly_notif, reward):
                 text=f"🔥 <b>تبریک! به سطح {monthly_notif[1]} باشگاه وفاداری رسیدید و "
                 f"{monthly_notif[2]}٪ تخفیف وفاداری برای خریدهای بعدی شما فعال شد.</b>",
             )
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as e:  # noqa: BLE001
+            logging.warning("loyalty tier notice failed: %s", e)
     if reward:
         base = reward[1]
         hits = reward[2] if len(reward) > 2 else []
@@ -3369,8 +4978,8 @@ async def post_purchase_notifications(bot, user_id, monthly_notif, reward):
             lines.append(f"🏅 به پله {n} دعوت موفق رسیدید: {amt:,} تومان پاداش ویژه به کیف پول شما اضافه شد!")
         try:
             await bot.send_message(chat_id=reward[0], text="\n".join(lines))
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as e:  # noqa: BLE001
+            logging.warning("referral reward notice failed: %s", e)
 
 
 async def send_rating_request(bot, user_id, req_id):
@@ -3378,9 +4987,10 @@ async def send_rating_request(bot, user_id, req_id):
     if not get_bool("rating_on"):
         return
     b = InlineKeyboardButton
-    markup = InlineKeyboardMarkup(
-        inline_keyboard=[[b(text=f"{n} ⭐", callback_data=f"rate_{req_id}_{n}") for n in range(1, 6)]]
-    )
+    def _star(n):
+        return b(text="⭐" * n, callback_data=f"rate_{req_id}_{n}")
+
+    markup = InlineKeyboardMarkup(inline_keyboard=[[_star(5)], [_star(4), _star(3)], [_star(2), _star(1)]])
     try:
         await bot.send_message(
             chat_id=user_id,
@@ -3450,6 +5060,7 @@ async def rating_handler(call: types.CallbackQuery):
 async def admin_confirm_action(call: types.CallbackQuery, state: FSMContext):
     req_id = int(call.data.split("_")[2])
     result = None  # برای شارژ و تمدید
+    after_pending = False
     with SessionLocal() as s:
         r = s.get(Request, req_id, with_for_update=True)
         if r is None:
@@ -3458,15 +5069,20 @@ async def admin_confirm_action(call: types.CallbackQuery, state: FSMContext):
         if r.status != "unanswered":
             await call.answer("این درخواست قبلاً بررسی شده است.", show_alert=True)
             return
+        if call.from_user.id != ADMIN_ID and r.user_id in staff_ids():
+            await call.answer("تأیید درخواستِ مربوط به خودِ ادمین فقط توسط ادمین اصلی ممکن است.", show_alert=True)
+            return
         rtype, uid, plan, price = r.req_type, r.user_id, r.plan_name, r.price or 0
         auto = None  # خرید خودکار بعد از شارژ
+        qty_n = 1
 
         if rtype == "charge":
             user = get_or_create_user(s, uid, lock=True)
+            after_pending = bool(r.after_buy)
             bonus, bonus_pct = charge_bonus_for(price, "short" if r.after_buy else "direct")
             _b0 = user.balance or 0
             user.balance = _b0 + price + bonus
-            wlog(s, uid, _b0, user.balance, "charge_confirmed", req_id, call.from_user.id)
+            wlog_charge(s, uid, _b0, price, bonus, req_id, call.from_user.id)
             r.status = "answered"
             r.answered_at = get_current_jalali()
             if r.after_buy:
@@ -3479,7 +5095,7 @@ async def admin_confirm_action(call: types.CallbackQuery, state: FSMContext):
                         user.balance = _b1 - co["final"]
                         wlog(s, uid, _b1, user.balance, "wallet_purchase", nreq.id)
                         auto = dict(req_id=nreq.id, rtype=nreq.req_type, plan=nreq.plan_name,
-                                    sid=nreq.service_id, co=co)
+                                    sid=nreq.service_id, co=co, qty=nreq.qty or 1)
                 except Exception as e:  # noqa: BLE001
                     logging.error("auto purchase after charge failed: %s", e)
                     s.rollback()
@@ -3490,7 +5106,7 @@ async def admin_confirm_action(call: types.CallbackQuery, state: FSMContext):
                     if r.status != "answered":
                         _b0 = user.balance or 0
                         user.balance = _b0 + price + bonus
-                        wlog(s, uid, _b0, user.balance, "charge_confirmed", req_id, call.from_user.id)
+                        wlog_charge(s, uid, _b0, price, bonus, req_id, call.from_user.id)
                         r.status = "answered"
                         r.answered_at = get_current_jalali()
             s.commit()
@@ -3505,15 +5121,17 @@ async def admin_confirm_action(call: types.CallbackQuery, state: FSMContext):
                 current = date.fromisoformat(cfg.expires_at) if cfg.expires_at else today_iran()
             except ValueError:
                 current = today_iran()
-            new_exp = max(current, today_iran()) + timedelta(days=30)
+            renew_days = r.custom_days or 30
+            new_exp = max(current, today_iran()) + timedelta(days=renew_days)
             cfg.expires_at = new_exp.isoformat()
             cfg.reminded = False
             r.status = "answered"
             r.answered_at = get_current_jalali()
-            monthly_notif, reward = register_purchase(s, uid, price)
+            monthly_notif, reward = register_purchase(s, uid, price, bool(r.paid_wallet))
             cfg_id_for_hold = cfg.id
             s.commit()
-            set_setting(f"renewhold_{cfg_id_for_hold}", (today_iran() + timedelta(days=3)).isoformat())
+            set_setting(f"renewhold_{cfg_id_for_hold}", _hold_until())
+            set_setting(f"cdays_{cfg_id_for_hold}", str(renew_days))
             result = ("renew", uid, plan, new_exp.isoformat(), (monthly_notif, reward))
         elif rtype == "addon":
             cfg = s.get(UserConfig, r.config_id) if r.config_id else None
@@ -3521,22 +5139,35 @@ async def admin_confirm_action(call: types.CallbackQuery, state: FSMContext):
                 await call.answer("سرویس مربوط به این افزونه پیدا نشد. درخواست را رد کنید.", show_alert=True)
                 return
             info = v3_apply_addon(cfg, plan)
+            cfg_hold = cfg.id
             r.status = "answered"
             r.answered_at = get_current_jalali()
-            monthly_notif, reward = register_purchase(s, uid, price)
+            earn = club_points_for(price)  # افزونه فقط امتیاز باشگاه می‌دهد، نه شمارندهٔ وفاداری و دعوت
+            if earn and not (r.paid_wallet and get_bool("club_skip_wallet")):
+                au = get_or_create_user(s, uid)
+                _club_award(s, au, earn)
+            monthly_notif, reward = None, None
             s.commit()
+            set_setting(f"renewhold_{cfg_hold}", _hold_until())
             result = ("addon", uid, plan, info, (monthly_notif, reward))
         else:
             sid = r.service_id
+            qty_n = max(1, r.qty or 1)
 
     await call.answer()
     markup = get_admin_main_keyboard(call.from_user.id)
 
     if result is None:  # خرید جدید: متن کانفیگ را از ادمین می‌گیریم
-        await state.update_data(target_user_id=uid, plan_name=plan, req_id=req_id, service_id=sid)
+        _wg = is_wg_service(sid)
+        await state.update_data(target_user_id=uid, plan_name=_strip_qty_label(plan), req_id=req_id, service_id=sid,
+                                qty_extra=False, qty_left=qty_n - 1, qty_total=qty_n, wg=_wg, wg_files=[])
         await state.set_state(PaymentState.waiting_for_admin_config)
+        if _wg:
+            await append_status(call, "✅ درخواست تایید شد.\n📁 این سفارش وایرگارد است: فایل‌های .conf را (حداکثر %d فایل، به صورت Document) بفرستید، بعد «ارسال به کاربر» را بزنید." % WG_MAX_FILES, None)
+            return
+        qty_note = f"\n🔢 این سفارش {qty_n} عددی است؛ کانفیگ‌ها را یکی‌یکی (۱ از {qty_n}) بفرستید.\n" if qty_n > 1 else ""
         await append_status(
-            call, "✅ درخواست تایید شد.\n⬇️ متن کانفیگ یا ساب‌لینک را برای ارسال به کاربر بفرستید.\n"
+            call, "✅ درخواست تایید شد." + qty_note + "\n⬇️ متن کانفیگ یا ساب‌لینک را برای ارسال به کاربر بفرستید.\n"
             "📝 قالب پیام:\nساب‌لینک\nتوضیح کاربر (اختیاری، زیر لینک برای کاربر می‌رود)\n---\nتوضیح ادمین (اختیاری، فقط برای شما)\n\n"
             "اگر خط --- ننویسید، هر متن بعد از لینک «توضیح ادمین» حساب می‌شود و برای کاربر نمی‌رود:", None
         )
@@ -3553,6 +5184,8 @@ async def admin_confirm_action(call: types.CallbackQuery, state: FSMContext):
                 user_text += f"\n\n🎁 پاداش شارژ: {b_[0]:,} تومان ({b_[1]}٪) هم به اعتبار شما اضافه شد."
             if extra:
                 user_text += "\n\n" + fill_text("t_wallet_paid") + "\n\n" + pending_notice()
+            elif after_pending:
+                user_text += "\n\nℹ️ سفارش قبلی‌ات به‌خاطر تغییر قیمت یا موجودی خودکار ثبت نشد؛ از «خرید سرویس» دوباره سفارش بده."
             await call.bot.send_message(chat_id=uid, text=user_text, reply_markup=status_markup(extra["req_id"]) if extra else None)
             await send_sticker(call.bot, uid, "sticker_charge")
         except Exception as e:  # noqa: BLE001
@@ -3564,8 +5197,14 @@ async def admin_confirm_action(call: types.CallbackQuery, state: FSMContext):
                 await notify_staff(call.bot, request_caption(nid, types.User(id=uid, is_bot=False, first_name=str(uid)), extra["co"], "renew", True), admin_request_markup(nid))
                 await call.message.answer(f"🔄 سفارش تمدید #{nid} از کیف پول کاربر پرداخت شد؛ برای تایید نهایی دکمه تایید را بزنید.")
             else:
-                await state.update_data(target_user_id=uid, plan_name=extra["plan"], req_id=nid, service_id=extra["sid"])
+                _qn = max(1, extra.get("qty") or 1)
+                _wg = is_wg_service(extra["sid"])
+                await state.update_data(target_user_id=uid, plan_name=_strip_qty_label(extra["plan"]), req_id=nid, service_id=extra["sid"],
+                                        qty_extra=False, qty_left=_qn - 1, qty_total=_qn, wg=_wg, wg_files=[])
                 await state.set_state(PaymentState.waiting_for_admin_config)
+                if _wg:
+                    await call.message.answer(f"🛒 سفارش وایرگارد «{esc(extra['plan'])}» (#{nid}) از کیف پول پرداخت شد.\n📁 فایل‌های .conf را (حداکثر %d، به صورت Document) بفرستید و «ارسال به کاربر» را بزنید." % WG_MAX_FILES)
+                    return
                 await call.message.answer(
                     f"🛒 سفارش «{esc(extra['plan'])}» (#{nid}) از کیف پول کاربر پرداخت شد.\n"
                     "⬇️ متن کانفیگ یا ساب‌لینک را برای ارسال به کاربر بفرستید.\n"
@@ -3584,6 +5223,7 @@ async def admin_confirm_action(call: types.CallbackQuery, state: FSMContext):
         except Exception as e:  # noqa: BLE001
             logging.error("notify renew failed: %s", e)
         await post_purchase_notifications(call.bot, uid, extra[0], extra[1])
+        spawn(live_finish(call.bot, req_id, True))
         await v3_post_delivery(call.bot, uid, req_id)
         try:
             await v3_upsell(call.bot, uid, req_id)
@@ -3591,42 +5231,155 @@ async def admin_confirm_action(call: types.CallbackQuery, state: FSMContext):
             logging.warning("upsell failed: %s", e)
 
 
-@dp.callback_query(F.data.startswith("admin_reject_"), Staff())
-async def admin_reject_action(call: types.CallbackQuery):
-    req_id = int(call.data.split("_")[2])
+def _reject_user_text(reason, refunded):
+    """پیام رد برای کاربر: 😔 کنار «رد شد» و ✍️ کنار پیام ادمین."""
+    reason = (reason or "").strip()
+    if reason:
+        msg = f"😔 متأسفانه درخواست شما رد شد ❌\n\n✍️ <b>پیام ادمین:</b>\n{esc(reason)}"
+    else:
+        msg = f"😔 {fill_text('t_rejected')} ❌"
+    if refunded:
+        msg += f"\n\n💰 مبلغ {refunded:,} تومان به کیف پول شما برگشت داده شد."
+    return msg
+
+
+async def _do_reject(bot, admin_id, req_id, reason):
+    """رد واقعی سفارش (همان منطق قبلی: بازگشت وجه، آزادسازی کد، برگشت جبران، ...). → (وضعیت, کاربر, مبلغ بازگشتی)"""
     refunded = 0
     with SessionLocal() as s:
         r = s.get(Request, req_id, with_for_update=True)
+        if r is None:
+            return "notfound", None, 0
+        if r.status != "unanswered":
+            return "already", None, 0
+        r.status = "rejected"
+        r.answered_at = get_current_jalali()
+        r.reject_reason = (reason or "").strip() or None
+        target_user = r.user_id
+        if r.paid_wallet and (r.price or 0) > 0:
+            user = get_or_create_user(s, target_user, lock=True)
+            _b0 = user.balance or 0
+            user.balance = _b0 + r.price
+            wlog(s, target_user, _b0, user.balance, "refund_rejected", req_id, admin_id)
+            refunded = r.price
+        release_code(s, r.discount_code, target_user)
+        was_comp = (
+            s.query(GrowthLog.id)
+            .filter(GrowthLog.user_id == target_user, GrowthLog.kind == "comp", GrowthLog.ref == str(req_id))
+            .first()
+        )
+        if was_comp:
+            cu = get_or_create_user(s, target_user, lock=True)
+            take = min(get_int("comp_amount"), cu.balance or 0)
+            if take > 0:
+                _c0 = cu.balance or 0
+                cu.balance = _c0 - take
+                wlog(s, target_user, _c0, cu.balance, "comp_reverse", req_id, admin_id)
+        if r.req_type == "trial":
+            tu = s.get(User, target_user)
+            if tu is not None:
+                tu.trial_used = False
+        s.commit()
+    log_action(admin_id, f"رد درخواست #{req_id}" + (f" | دلیل: {reason[:120]}" if reason else ""))
+    spawn(live_finish(bot, req_id, False))
+    try:
+        await bot.send_message(chat_id=target_user, text=_reject_user_text(reason, refunded))
+    except Exception as e:  # noqa: BLE001
+        logging.warning("reject notice to user %s failed: %s", target_user, e)
+    return "ok", target_user, refunded
+
+
+async def _reject_mark_card(bot, data, line):
+    """کارت درخواست (پیام اصلی ادمین) را با وضعیت نهایی به‌روز می‌کند."""
+    try:
+        new_text = f"{data.get('card_text', '')}\n\n{line}"
+        if data.get("card_photo"):
+            await bot.edit_message_caption(
+                chat_id=data["card_chat"], message_id=data["card_msg"], caption=new_text, reply_markup=None, parse_mode=None,
+            )
+        else:
+            await bot.edit_message_text(
+                new_text, chat_id=data["card_chat"], message_id=data["card_msg"], reply_markup=None, parse_mode=None,
+            )
+    except Exception as e:  # noqa: BLE001
+        logging.warning("reject card update failed: %s", e)
+
+
+@dp.callback_query(F.data.regexp(r"^admin_reject_\d+$"), Staff())
+async def admin_reject_action(call: types.CallbackQuery, state: FSMContext):
+    """مرحلهٔ ۱: هنوز چیزی رد نشده؛ دلیل رد را از ادمین می‌گیریم. تا ثبت دلیل/تأیید، سفارش در انتظار می‌ماند."""
+    req_id = int(call.data.split("_")[2])
+    with SessionLocal() as s:
+        r = s.get(Request, req_id)
         if r is None:
             await call.answer("درخواست یافت نشد.", show_alert=True)
             return
         if r.status != "unanswered":
             await call.answer("این درخواست قبلاً بررسی شده است.", show_alert=True)
             return
-        r.status = "rejected"
-        r.answered_at = get_current_jalali()
-        target_user = r.user_id
-        if r.paid_wallet and (r.price or 0) > 0:
-            user = get_or_create_user(s, target_user, lock=True)
-            _b0 = user.balance or 0
-            user.balance = _b0 + r.price
-            wlog(s, target_user, _b0, user.balance, "refund_rejected", req_id, call.from_user.id)
-            refunded = r.price
-        release_code(s, r.discount_code, target_user)
-        if r.req_type == "trial":
-            tu = s.get(User, target_user)
-            if tu is not None:
-                tu.trial_used = False
-        s.commit()
+    await call.answer()
+    await state.set_state(PaymentState.rejecting_reason)
+    await state.update_data(
+        rej_req=req_id, card_chat=call.message.chat.id, card_msg=call.message.message_id,
+        card_photo=bool(call.message.photo),
+        card_text=(call.message.caption if call.message.caption is not None else (call.message.text or "")),
+    )
+    b = InlineKeyboardButton
+    markup = InlineKeyboardMarkup(inline_keyboard=[
+        [b(text="⏭ رد بدون دلیل", callback_data=f"rejgo_{req_id}")],
+        [b(text="↩️ انصراف (درخواست در انتظار می‌ماند)", callback_data=f"rejno_{req_id}")],
+    ])
+    await call.message.answer(
+        f"✍️ <b>دلیل رد درخواست #{req_id}</b> را بنویسید.\n"
+        "همین متن (با 😔 کنار «رد شد» و ✍️ کنار پیام ادمین) برای کاربر ارسال می‌شود و بعدش درخواست رد می‌شود.",
+        reply_markup=markup,
+    )
 
-    await call.answer("درخواست رد شد.")
-    log_action(call.from_user.id, f"رد درخواست #{req_id}")
-    await append_status(call, "❌ وضعیت: درخواست رد شد.", get_admin_main_keyboard(call.from_user.id))
-    msg = fill_text("t_rejected")
-    if refunded:
-        msg += f"\n💰 مبلغ {refunded:,} تومان به کیف پول شما برگشت داده شد."
+
+@dp.message(PaymentState.rejecting_reason, Staff())
+async def admin_reject_reason(message: types.Message, state: FSMContext):
+    data = await state.get_data()
+    req_id = data.get("rej_req")
+    text_ = (message.text or "").strip()
+    if not req_id:
+        await state.clear()
+        return
+    if not text_ or text_.startswith("/"):
+        await message.answer("دلیل را به‌صورت متن بنویسید، یا یکی از دکمه‌های بالا را بزنید.")
+        return
+    if len(text_) > 800:
+        await message.answer("دلیل خیلی طولانی است (حداکثر ۸۰۰ کاراکتر). کوتاه‌تر بنویسید.")
+        return
+    await state.clear()
+    st, _uid, refunded = await _do_reject(message.bot, message.from_user.id, req_id, text_)
+    if st == "ok":
+        await _reject_mark_card(message.bot, data, "❌ وضعیت: درخواست رد شد (دلیل برای کاربر ارسال شد).")
+        await message.answer(f"✅ درخواست #{req_id} رد شد و دلیل برای کاربر ارسال شد.", reply_markup=get_admin_main_keyboard(message.from_user.id))
+    else:
+        await message.answer("این درخواست قبلاً بررسی شده یا یافت نشد.", reply_markup=get_admin_main_keyboard(message.from_user.id))
+
+
+@dp.callback_query(F.data.regexp(r"^rejgo_\d+$"), Staff())
+async def admin_reject_no_reason(call: types.CallbackQuery, state: FSMContext):
+    req_id = int(call.data.split("_")[1])
+    data = await state.get_data()
+    await state.clear()
+    st, _uid, _ref = await _do_reject(call.bot, call.from_user.id, req_id, "")
+    await call.answer("درخواست رد شد." if st == "ok" else "این درخواست قبلاً بررسی شده است.", show_alert=(st != "ok"))
+    if st == "ok" and data.get("rej_req") == req_id:
+        await _reject_mark_card(call.bot, data, "❌ وضعیت: درخواست رد شد.")
     try:
-        await call.bot.send_message(chat_id=target_user, text=msg)
+        await call.message.edit_text(f"❌ درخواست #{req_id} بدون دلیل رد شد." if st == "ok" else "این درخواست قبلاً بررسی شده است.", reply_markup=None)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+@dp.callback_query(F.data.regexp(r"^rejno_\d+$"), Staff())
+async def admin_reject_cancel(call: types.CallbackQuery, state: FSMContext):
+    await call.answer("انصراف داده شد؛ درخواست همچنان در انتظار است.")
+    await state.clear()
+    try:
+        await call.message.edit_text("↩️ رد درخواست لغو شد؛ درخواست همچنان در انتظار بررسی است.", reply_markup=None)
     except Exception:  # noqa: BLE001
         pass
 
@@ -3651,6 +5404,7 @@ def users_filter_row(current):
 async def admin_users_list_handler(call: types.CallbackQuery, state: FSMContext):
     await call.answer()
     await state.clear()
+    lv_clear_origin(call.from_user.id)
     flt, page = "all", 1
     if call.data.startswith("ausers_"):
         _, flt, p = call.data.split("_")
@@ -3696,9 +5450,70 @@ async def admin_users_list_handler(call: types.CallbackQuery, state: FSMContext)
         nav.append(InlineKeyboardButton(text="بعدی ➡️", callback_data=f"ausers_{flt}_{page + 1}"))
     if nav:
         keyboard.append(nav)
-    keyboard.append([InlineKeyboardButton(text="🔎 جستجوی کاربر", callback_data="admin_user_search")])
+    keyboard.append([
+        InlineKeyboardButton(text="🔎 جستجوی کاربر", callback_data="admin_user_search"),
+        InlineKeyboardButton(text="📢 تازه‌واردهای کانال", callback_data="ajoin_0"),
+    ])
     keyboard.append([InlineKeyboardButton(text="🔙 بازگشت به پنل", callback_data="admin_home")])
     await edit_or_send(call, out, InlineKeyboardMarkup(inline_keyboard=keyboard))
+
+
+# ---------------------------------------------------------------------------
+# تازه‌واردهای کانال (داخل مدیریت کاربران)
+# ---------------------------------------------------------------------------
+JOINS_PER_PAGE = 10
+
+
+@dp.callback_query(F.data.startswith("ajoin_"), Perm("users"))
+async def admin_channel_joins(call: types.CallbackQuery):
+    await call.answer()
+    try:
+        page = max(0, int(call.data.split("_", 1)[1]))
+    except ValueError:
+        page = 0
+    now = now_iran()
+    today = now.strftime("%Y-%m-%d")
+    week = (now - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M")
+    with SessionLocal() as s:
+        total = s.query(ChannelJoin).count()
+        n_today = s.query(ChannelJoin).filter(ChannelJoin.joined_iso >= today).count()
+        n_week = s.query(ChannelJoin).filter(ChannelJoin.joined_iso >= week).count()
+        rows = (
+            s.query(ChannelJoin).order_by(ChannelJoin.joined_iso.desc())
+            .offset(page * JOINS_PER_PAGE).limit(JOINS_PER_PAGE).all()
+        )
+        ids = [r.user_id for r in rows]
+        started = {r[0] for r in s.query(User.user_id).filter(User.user_id.in_(ids)).all()} if ids else set()
+        data = [(r.user_id, r.first_name, r.username, r.joined_iso, bool(r.active)) for r in rows]
+
+    out = [
+        "📢 <b>تازه‌واردهای کانال</b>",
+        f"📅 امروز: <b>{n_today}</b> | ۷ روز اخیر: <b>{n_week}</b> | کل ثبت‌شده: <b>{total}</b>",
+        "",
+    ]
+    b = InlineKeyboardButton
+    kb = []
+    for uid, fn, un, iso, active in data:
+        when = jalali_join_text(None, iso, short=True)
+        name = fn or (f"@{un}" if un else str(uid))
+        status = ("🟢" if active else "🚪") + ("" if uid in started else " 👻")
+        out.append(f"{status} {esc(name)}" + (f" @{esc(un)}" if un and fn else "") + f" <code>{uid}</code>\n      ⏱ {when}")
+        if uid in started:
+            kb.append([b(text=f"👤 {name[:26]}", callback_data=f"manage_user_{uid}")])
+    if not data:
+        out.append("هنوز ورودی ثبت نشده است.\n(ثبت از لحظه‌ای شروع می‌شود که ربات ادمین کانال است و کانال در تنظیمات پایش تعریف شده.)")
+    else:
+        out.append("\n🟢 عضو | 🚪 ترک کرده | 👻 ربات را استارت نکرده")
+    nav = []
+    if page > 0:
+        nav.append(b(text="⬅️ جدیدتر", callback_data=f"ajoin_{page - 1}"))
+    if (page + 1) * JOINS_PER_PAGE < total:
+        nav.append(b(text="قدیمی‌تر ➡️", callback_data=f"ajoin_{page + 1}"))
+    if nav:
+        kb.append(nav)
+    kb.append([b(text="🔗 منابع ورود (لینک‌های دعوت)", callback_data="ajsrc")])
+    kb.append([b(text="🔙 لیست کاربران", callback_data="admin_users")])
+    await edit_or_send(call, "\n".join(out), InlineKeyboardMarkup(inline_keyboard=kb))
 
 
 @dp.callback_query(F.data == "admin_user_search", Perm("users"))
@@ -3738,7 +5553,19 @@ async def admin_user_search_result(message: types.Message, state: FSMContext):
     await message.answer(out, reply_markup=InlineKeyboardMarkup(inline_keyboard=keyboard))
 
 
-async def _render_user_management(target, user_id: int):
+_lv_origin = {}  # admin_id -> (user_id, back_callback, ts): کاربری که از لیست خروج‌ها باز شده
+
+
+def lv_clear_origin(admin_id):
+    _lv_origin.pop(admin_id, None)
+
+
+async def _render_user_management(target, user_id: int, back=None):
+    if back is None:
+        adm = getattr(getattr(target, "from_user", None), "id", None)
+        o = _lv_origin.get(adm)
+        if o and o[0] == user_id and time.time() - o[2] < 1800:
+            back = o[1]
     with SessionLocal() as s:
         user = s.get(User, user_id)
         if user is None:
@@ -3747,11 +5574,18 @@ async def _render_user_management(target, user_id: int):
         name = user_display(user)
         balance = user.balance or 0
         banned = bool(user.is_banned)
-        count = user.purchase_count_current_month or 0
-        has_monthly = bool(user.has_monthly_discount)
+        _same_m = user.last_purchase_month == jalali_today().strftime("%Y/%m")  # #18
+        count = (user.purchase_count_current_month or 0) if _same_m else 0
+        has_monthly = bool(user.has_monthly_discount) and _same_m
+        club_pts = user.points or 0
         note = user.note or ""
         referred_by = user.referred_by
         joined_txt = jalali_join_text(user.joined_at, user.joined_iso)
+        exit_lines = ""
+        if user.blocked:
+            exit_lines += "🚫 ربات را بلاک کرده" + (f" ({esc(user.blocked_iso)})" if user.blocked_iso else "") + "\n"
+        if user.left_channel:
+            exit_lines += "📢 کانال را ترک کرده" + (f" ({esc(user.left_channel_iso)})" if user.left_channel_iso else "") + "\n"
         configs = [
             (c.id, c.config_name, c.expires_at, c.config_details)
             for c in s.query(UserConfig).filter(UserConfig.user_id == user_id).all()
@@ -3763,9 +5597,11 @@ async def _render_user_management(target, user_id: int):
         f"👤 {esc(name)}\n"
         f"📅 عضویت: {joined_txt}\n\n"
         f"💳 موجودی فعلی: {balance:,} تومان\n"
+        f"⭐ امتیاز باشگاه: {club_pts:,}\n"
         f"📋 وضعیت دسترسی: {'🔴 مسدود (بن)' if banned else '🟢 باز'}\n"
         f"🎁 آفر وفاداری: {status_text}\n"
     )
+    out += exit_lines
     if referred_by:
         out += f"🔗 دعوت‌شده توسط: <code>{referred_by}</code>\n"
     if note:
@@ -3793,13 +5629,15 @@ async def _render_user_management(target, user_id: int):
                 b(text="📝 یادداشت", callback_data=f"note_{user_id}"),
                 b(text="📜 تاریخچه", callback_data=f"uhist_{user_id}"),
             ],
-            [b(text="📒 دفتر کل کیف پول", callback_data=f"{CB.WL}{user_id}")],
+            [b(text="📒 دفتر کل کیف پول", callback_data=f"{CB.WL}{user_id}"), b(text="⭐ امتیاز باشگاه", callback_data=f"upt_{user_id}")],
+            [b(text="🤖 تاریخچه AI", callback_data=f"aih_{user_id}")],
             [
                 b(
                     text="🔓 آزاد سازی کاربر" if banned else "🚫 مسدود کردن (بن) کاربر",
                     callback_data=f"toggle_ban_{user_id}",
                 )
             ],
+            [b(text=("🔙 بازگشت به گزارش هوش مصنوعی" if str(back).startswith("aig") else ("🔙 بازگشت به تراکنش‌های آمار کلی" if str(back).startswith("stl_") else ("🔙 بازگشت به سرویس" if str(back).startswith("asv_") else ("🔙 بازگشت به درخواست" if str(back).startswith("admin_detail_") else "🔙 بازگشت به لیست خروج‌ها")))), callback_data=back)] if back else
             [b(text="🔙 بازگشت به لیست کاربران", callback_data="admin_users")],
         ]
     )
@@ -3811,6 +5649,100 @@ async def admin_user_management_handler(call: types.CallbackQuery, state: FSMCon
     await call.answer()
     await state.clear()
     await _render_user_management(call, int(call.data.split("_")[2]))
+
+
+def _upt_view(uid):
+    value, min_redeem = get_int("club_point_value"), get_int("club_min_redeem")
+    with SessionLocal() as s:
+        u = s.get(User, uid)
+        points = (u.points if u else 0) or 0
+        name = user_display(u) if u else str(uid)
+    out = (
+        f"⭐ <b>امتیاز باشگاه</b> — {esc(name)} (<code>{uid}</code>)\n\n"
+        f"امتیاز فعلی: <b>{points:,}</b>\n"
+        f"ارزش هر امتیاز: {value:,} تومان → معادل <b>{points * value:,}</b> تومان\n"
+        f"حداقل امتیاز تبدیل برای خود کاربر: {min_redeem}\n\n"
+        "تبدیل توسط ادمین، همهٔ امتیاز را به کیف پول می‌برد و مثل تبدیل خود کاربر در دفتر کل (تبدیل امتیاز باشگاه) "
+        "و آمار «اعتبار رایگان» ثبت می‌شود."
+    )
+    b = InlineKeyboardButton
+    rows = []
+    if value > 0 and points >= 1:
+        rows.append([b(text=f"💳 تبدیل {points:,} امتیاز به {points * value:,} تومان", callback_data=f"uptc_{uid}")])
+    rows.append([b(text=f"➕ {n}", callback_data=f"uptp_{uid}_{n}") for n in (10, 50, 100)])
+    rows.append([b(text=f"➖ {n}", callback_data=f"uptp_{uid}_-{n}") for n in (10, 50, 100)])
+    rows.append([b(text="🔙 بازگشت", callback_data=f"manage_user_{uid}")])
+    return out, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@dp.callback_query(F.data.regexp(r"^upt_\d+$"), Perm("balance"))
+async def admin_pts_menu(call: types.CallbackQuery, state: FSMContext):
+    await call.answer()
+    await state.clear()
+    out, markup = _upt_view(int(call.data.split("_")[1]))
+    await edit_or_send(call, out, markup)
+
+
+@dp.callback_query(F.data.regexp(r"^uptp_\d+_-?\d+$"), Perm("balance"))
+async def admin_pts_adjust(call: types.CallbackQuery):
+    _, uid, delta = call.data.split("_")
+    uid, delta = int(uid), int(delta)
+    with SessionLocal() as s:
+        u = get_or_create_user(s, uid, lock=True)
+        old = u.points or 0
+        u.points = max(0, old + delta)
+        new = u.points
+        s.commit()
+    log_action(call.from_user.id, f"تغییر امتیاز باشگاه کاربر {uid}: {old} → {new}")
+    await call.answer(f"✅ امتیاز: {old:,} → {new:,}", show_alert=True)
+    out, markup = _upt_view(uid)
+    await edit_or_send(call, out, markup)
+
+
+@dp.callback_query(F.data.regexp(r"^uptc_\d+$"), Perm("balance"))
+async def admin_pts_convert_confirm(call: types.CallbackQuery):
+    await call.answer()
+    uid = int(call.data.split("_")[1])
+    value = get_int("club_point_value")
+    with SessionLocal() as s:
+        u = s.get(User, uid)
+        points = (u.points if u else 0) or 0
+    if value <= 0 or points < 1:
+        await call.answer("امتیازی برای تبدیل نیست.", show_alert=True)
+        return
+    b = InlineKeyboardButton
+    markup = InlineKeyboardMarkup(inline_keyboard=[
+        [b(text="✅ تأیید و تبدیل", callback_data=f"uptd_{uid}_{points}")],
+        [b(text="❌ انصراف", callback_data=f"upt_{uid}")],
+    ])
+    await edit_or_send(
+        call, f"آیا {points:,} امتیاز کاربر <code>{uid}</code> به <b>{points * value:,}</b> تومان اعتبار کیف پول تبدیل شود؟", markup,
+    )
+
+
+@dp.callback_query(F.data.regexp(r"^uptd_\d+_\d+$"), Perm("balance"))
+async def admin_pts_convert_do(call: types.CallbackQuery):
+    _, uid, pts = call.data.split("_")
+    uid, pts = int(uid), int(pts)
+    value = get_int("club_point_value")
+    with SessionLocal() as s:
+        u = get_or_create_user(s, uid, lock=True)  # دابل‌کلیک دوبار اعتبار نمی‌دهد
+        points = u.points or 0
+        if value <= 0 or points < 1 or points != pts:  # امتیاز بین نمایش و تأیید عوض شده
+            await call.answer("امتیاز کاربر تغییر کرده؛ دوباره بررسی کنید.", show_alert=True)
+            out, markup = _upt_view(uid)
+            await edit_or_send(call, out, markup)
+            return
+        credit = points * value
+        u.points = 0
+        b0 = u.balance or 0
+        u.balance = b0 + credit
+        wlog(s, uid, b0, u.balance, "club_redeem", points, by=call.from_user.id)
+        s.commit()
+    log_action(call.from_user.id, f"تبدیل {points} امتیاز کاربر {uid} به {credit:,} تومان")
+    await call.answer(f"✅ {credit:,} تومان به کیف پول اضافه شد.", show_alert=True)
+    out, markup = _upt_view(uid)
+    await edit_or_send(call, out, markup)
 
 
 @dp.callback_query(F.data.startswith("toggle_ban_"), Perm("users"))
@@ -3918,16 +5850,31 @@ async def _render_user_config(call, cfg_id, user_id, fresh=True):
         out += f"\n📝 <b>توضیحات (فقط برای ادمین):</b>\n{esc(desc[:1200])}\n"
 
     b = InlineKeyboardButton
-    markup = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                b(text="🗑 حذف", callback_data=f"del_cfg_user_{cfg_id}_{user_id}"),
-                b(text="📅 تغییر تاریخ", callback_data=f"cfgexp_{cfg_id}_{user_id}"),
-            ],
-            [b(text="🔄 بررسی دوباره", callback_data=f"ucfg_{cfg_id}_{user_id}")],
-            [b(text="🔙 بازگشت به کاربر", callback_data=f"manage_user_{user_id}")],
-        ]
-    )
+    _adm = getattr(getattr(call, "from_user", None), "id", None)
+    _ctx = _ASV_CTX.get(_adm)
+    if _ctx and _ctx[0] == cfg_id and time.time() - _ctx[1] < 1800:
+        markup = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    b(text="🗑 حذف", callback_data=f"del_cfg_user_{cfg_id}_{user_id}_a"),
+                    b(text="📅 تغییر تاریخ", callback_data=f"cfgexp_{cfg_id}_{user_id}"),
+                ],
+                [b(text="🔄 بررسی دوباره", callback_data=f"asv_{cfg_id}")],
+                [b(text="👤 مدیریت کاربر", callback_data=f"asu_{cfg_id}_{user_id}")],
+                [b(text="🔙 بازگشت به لیست سرویس‌ها", callback_data="admin_svcs_b")],
+            ]
+        )
+    else:
+        markup = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    b(text="🗑 حذف", callback_data=f"del_cfg_user_{cfg_id}_{user_id}"),
+                    b(text="📅 تغییر تاریخ", callback_data=f"cfgexp_{cfg_id}_{user_id}"),
+                ],
+                [b(text="🔄 بررسی دوباره", callback_data=f"ucfg_{cfg_id}_{user_id}")],
+                [b(text="🔙 بازگشت به کاربر", callback_data=f"manage_user_{user_id}")],
+            ]
+        )
     await edit_or_send(call, out, markup)
 
 
@@ -3936,35 +5883,205 @@ async def admin_user_config_detail(call: types.CallbackQuery, state: FSMContext)
     await call.answer("در حال بررسی…")
     await state.clear()
     _, cfg_id, uid = call.data.split("_")
+    _ASV_CTX.pop(call.from_user.id, None)
     await _render_user_config(call, int(cfg_id), int(uid))
 
 
-@dp.callback_query(F.data.startswith("del_cfg_user_"), Perm("users"))
-async def delete_config_user_action(call: types.CallbackQuery):
-    parts = call.data.split("_")
-    cfg_id, target_user_id = int(parts[3]), int(parts[4])
+def _cfg_paid_info(cfg_id, user_id, cfg_name):
+    """(مبلغ خرید اولیه, مجموع تمدیدها) از درخواست‌های تأییدشده‌ی همین سرویس؛ برای سرویس‌های قدیمی از نام پلن حدس زده می‌شود."""
+    with SessionLocal() as s:
+        buy = (
+            s.query(Request)
+            .filter(Request.config_id == cfg_id, Request.req_type == "buy", Request.status == "answered")
+            .order_by(Request.id.asc())
+            .first()
+        )
+        if buy is None and cfg_name:
+            buy = (
+                s.query(Request)
+                .filter(
+                    Request.user_id == user_id, Request.plan_name == cfg_name,
+                    Request.req_type == "buy", Request.status == "answered",
+                )
+                .order_by(Request.id.desc())
+                .first()
+            )
+        buy_price = 0
+        if buy is not None:
+            buy_price = int(buy.price or 0) // max(int(buy.qty or 1), 1)  # سفارش چندتایی: سهم همین سرویس
+        renew_total = sum(
+            int(r.price or 0)
+            for r in s.query(Request)
+            .filter(Request.config_id == cfg_id, Request.req_type == "renew", Request.status == "answered")
+            .all()
+        )
+    return buy_price, renew_total
+
+
+def _refund_ask_markup(cfg_id, uid, full):
+    b = InlineKeyboardButton
+    rows = []
+    if full > 0:
+        rows.append([b(text=f"💰 برگشت کامل ({full:,} تومان)", callback_data=f"dcr_{cfg_id}_{uid}_f")])
+    rows.append([b(text="✍️ مبلغ دلخواه", callback_data=f"dcr_{cfg_id}_{uid}_c")])
+    rows.append([b(text="🚫 حذف بدون بازگشت وجه", callback_data=f"dcr_{cfg_id}_{uid}_n")])
+    rows.append([b(text="↩️ انصراف", callback_data=f"ucfg_{cfg_id}_{uid}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _refund_ask_text(cfg_id, uid, name, full, buy_price, renew_total):
+    out = f"🗑 <b>حذف سرویس «{esc(name or '')}»</b> (#{cfg_id})\n\nهزینه‌ی این سرویس به کیف پول کاربر <code>{uid}</code> برگردانده شود؟\n\n"
+    if full > 0:
+        out += f"💳 مبلغ خرید: {buy_price:,} تومان\n"
+        if renew_total:
+            out += f"🔄 مجموع تمدیدها: {renew_total:,} تومان\n"
+        out += f"💰 جمع پرداختی: <b>{full:,}</b> تومان\n"
+    else:
+        out += "ℹ️ مبلغ پرداختی ثبت‌شده‌ای برای این سرویس پیدا نشد (تست رایگان یا سرویس قدیمی).\n"
+    out += "\nیکی از گزینه‌ها را بزنید 👇"
+    return out
+
+
+async def _admin_cfg_delete(bot, admin_id, cfg_id, target_user_id, refund=0):
+    """سرویس را حذف می‌کند و (اگر refund>0) همان مبلغ را به کیف پول کاربر برمی‌گرداند. ← (حذف شد؟, موجودی جدید)"""
+    new_balance = None
+    deleted = False
+    with SessionLocal() as s0:
+        _c0 = s0.get(UserConfig, cfg_id)
+        _plan = (_c0.config_name or "") if _c0 is not None else ""
+    _paid = sum(_cfg_paid_info(cfg_id, target_user_id, _plan)) if refund > 0 else 0
+    _full = 1 if (refund > 0 and _paid > 0 and refund >= _paid) else 0  # بازگشت کامل = فروش لغو‌شده؛ جزئی = فقط کاهش مبلغ
     with SessionLocal() as s:
         cfg = s.get(UserConfig, cfg_id)
         if cfg is not None:
+            deleted = True
             s.delete(cfg)
+            if refund > 0:
+                user = get_or_create_user(s, target_user_id, lock=True)
+                b0 = user.balance or 0
+                user.balance = b0 + refund
+                new_balance = user.balance
+                # ref = «شناسه|کامل؟|نام پلن» ← برای آمار فروش خالص (نام پلن بعد از حذف سرویس از دست می‌رود)
+                wlog(s, target_user_id, b0, user.balance, "service_refund", f"{cfg_id}|{_full}|{_plan[:40]}", admin_id)
             s.commit()
+    if deleted:
+        _cfg_del_record("admin")
     if get_setting(f"cdesc_{cfg_id}"):
         set_setting(f"cdesc_{cfg_id}", "")
     if get_setting(f"cudesc_{cfg_id}"):
         set_setting(f"cudesc_{cfg_id}", "")
-    log_action(call.from_user.id, f"حذف کانفیگ {cfg_id} کاربر {target_user_id}")
+    log_action(
+        admin_id,
+        f"حذف کانفیگ {cfg_id} کاربر {target_user_id}" + (f" + بازگشت {refund:,} تومان به کیف پول" if deleted and refund > 0 else ""),
+    )
+    if deleted:
+        msg = "⚠️ یکی از سرویس‌های شما توسط ادمین حذف شد."
+        if refund > 0:
+            msg += f"\n💰 مبلغ {refund:,} تومان به کیف پول شما برگشت داده شد."
+        try:
+            await bot.send_message(chat_id=target_user_id, text=msg)
+        except Exception as e:  # noqa: BLE001
+            logging.warning("delete-config notice to user %s failed: %s", target_user_id, e)
+    return deleted, new_balance
+
+
+@dp.callback_query(F.data.startswith("del_cfg_user_"), Perm("users"))
+async def delete_config_user_action(call: types.CallbackQuery, state: FSMContext):
+    parts = call.data.split("_")
+    cfg_id, target_user_id = int(parts[3]), int(parts[4])
+    from_active = len(parts) > 5 and parts[5] == "a"  # از «سرویس‌های فعال» آمده بود
+    if not from_active:
+        # از مدیریت کاربر: اول بپرس هزینه برگردد یا نه
+        with SessionLocal() as s:
+            cfg = s.get(UserConfig, cfg_id)
+            name = cfg.config_name if cfg is not None else None
+            exists = cfg is not None
+        if not exists:
+            await call.answer("این سرویس دیگر وجود ندارد.", show_alert=True)
+            await _render_user_management(call, target_user_id)
+            return
+        await call.answer()
+        await state.clear()
+        buy_price, renew_total = _cfg_paid_info(cfg_id, target_user_id, name)
+        full = buy_price + renew_total
+        await edit_or_send(
+            call,
+            _refund_ask_text(cfg_id, target_user_id, name, full, buy_price, renew_total),
+            _refund_ask_markup(cfg_id, target_user_id, full),
+        )
+        return
+    await _admin_cfg_delete(call.bot, call.from_user.id, cfg_id, target_user_id, 0)
     await call.answer("کانفیگ کاربر حذف شد.", show_alert=True)
-    try:
-        await call.bot.send_message(chat_id=target_user_id, text="⚠️ یکی از سرویس‌های شما توسط ادمین حذف شد.")
-    except Exception:  # noqa: BLE001
-        pass
-    await _render_user_management(call, target_user_id)
+    _ASV_CTX.pop(call.from_user.id, None)
+    text_, markup, _pg, _tot = _asv_view(_ADM_PG.get((call.from_user.id, "svc"), 1))
+    await edit_or_send(call, text_, markup)
+
+
+@dp.callback_query(F.data.regexp(r"^dcr_\d+_-?\d+_[fnc]$"), Perm("users"))
+async def delete_config_refund_choice(call: types.CallbackQuery, state: FSMContext):
+    _, cfg_id, uid, mode = call.data.split("_")
+    cfg_id, uid = int(cfg_id), int(uid)
+    with SessionLocal() as s:
+        cfg = s.get(UserConfig, cfg_id)
+        name = cfg.config_name if cfg is not None else None
+        exists = cfg is not None
+    if not exists:
+        await call.answer("این سرویس دیگر وجود ندارد.", show_alert=True)
+        await state.clear()
+        await _render_user_management(call, uid)
+        return
+    if mode == "c":
+        await call.answer()
+        await state.set_state(PaymentState.cfg_refund_amount)
+        await state.update_data(rf_cfg=cfg_id, rf_uid=uid)
+        await edit_or_send(
+            call,
+            f"✍️ چند تومان به کیف پول کاربر <code>{uid}</code> برگردد؟\n"
+            f"(سرویس «{esc(name or '')}» بعد از ثبت مبلغ حذف می‌شود.)\n\nفقط عدد بفرستید (مثال: 150000 یا «150 هزار»).",
+            InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="↩️ انصراف", callback_data=f"del_cfg_user_{cfg_id}_{uid}")]]),
+        )
+        return
+    refund = 0
+    if mode == "f":
+        buy_price, renew_total = _cfg_paid_info(cfg_id, uid, name)
+        refund = buy_price + renew_total
+    await state.clear()
+    _d, nb = await _admin_cfg_delete(call.bot, call.from_user.id, cfg_id, uid, refund)
+    await call.answer(
+        "سرویس حذف شد" + (f" و {refund:,} تومان به کیف پول برگشت." if refund > 0 else " (بدون بازگشت وجه)."),
+        show_alert=True,
+    )
+    await _render_user_management(call, uid)
+
+
+@dp.message(PaymentState.cfg_refund_amount, Perm("users"))
+async def delete_config_refund_amount(message: types.Message, state: FSMContext):
+    data = await state.get_data()
+    cfg_id, uid = data.get("rf_cfg"), data.get("rf_uid")
+    if cfg_id is None or uid is None:
+        await state.clear()
+        return
+    amt = parse_amount((message.text or "").strip())
+    if amt is None or not (1 <= amt <= 100_000_000):
+        await message.answer("مبلغ معتبر بفرستید (عدد بین ۱ تا ۱۰۰,۰۰۰,۰۰۰ تومان).")
+        return
+    await state.clear()
+    deleted, nb = await _admin_cfg_delete(message.bot, message.from_user.id, cfg_id, uid, amt)
+    await message.answer(
+        ("✅ سرویس حذف شد و " + f"{amt:,} تومان به کیف پول کاربر برگشت داده شد." + (f"\n💳 موجودی جدید: {nb:,} تومان" if nb is not None else ""))
+        if deleted
+        else "این سرویس دیگر وجود ندارد."
+    )
+    await _render_user_management(message, uid)
 
 
 @dp.callback_query(F.data.startswith("cfgexp_"), Perm("users"))
 async def cfg_expiry_start(call: types.CallbackQuery, state: FSMContext):
     await call.answer()
     _, cfg_id, uid = call.data.split("_")
+    _c = _ASV_CTX.get(call.from_user.id)
+    if _c and _c[0] == int(cfg_id):
+        _lv_origin[call.from_user.id] = (int(uid), f"asv_{cfg_id}", time.time())
     await state.set_state(PaymentState.editing_expiry)
     await state.update_data(exp_cfg=int(cfg_id), exp_uid=int(uid))
     markup = InlineKeyboardMarkup(
@@ -4011,14 +6128,15 @@ async def cfg_expiry_save(message: types.Message, state: FSMContext):
         cfg.expires_at = new_date.isoformat()
         cfg.reminded = False
         s.commit()
+    set_setting(f"renewhold_{cfg_id}", _hold_until())
     await state.clear()
     log_action(message.from_user.id, f"تنظیم تاریخ انقضای کانفیگ {cfg_id} به {new_date.isoformat()}")
     try:
         await message.bot.send_message(
             chat_id=uid, text=f"📅 تاریخ پایان یکی از سرویس‌های شما به {jalali_from_iso(new_date.isoformat())} تغییر کرد."
         )
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as e:  # noqa: BLE001
+        logging.warning("expiry-change notice to user %s failed: %s", uid, e)
     await _render_user_management(message, uid)
 
 
@@ -4084,6 +6202,7 @@ async def process_balance_adjustment(message: types.Message, state: FSMContext):
         await message.answer(f"مبلغ بیش از حد مجاز است (حداکثر {MAX_BALANCE:,} تومان).")
         return
 
+    txid = None
     with SessionLocal() as s:
         user = get_or_create_user(s, uid, lock=True)
         current = user.balance or 0
@@ -4101,6 +6220,12 @@ async def process_balance_adjustment(message: types.Message, state: FSMContext):
             new_balance = amount
         user.balance = new_balance
         wlog(s, uid, current, new_balance, "admin_adjust", mode, message.from_user.id)
+        s.flush()
+        _tx = (
+            s.query(WalletTx).filter(WalletTx.user_id == uid, WalletTx.reason == "admin_adjust")
+            .order_by(WalletTx.id.desc()).first()
+        ) if current != new_balance else None
+        txid = _tx.id if _tx else None
         s.commit()
 
     await state.clear()
@@ -4112,18 +6237,54 @@ async def process_balance_adjustment(message: types.Message, state: FSMContext):
                 text=f"⚠️ ادمین فرعی <code>{message.from_user.id}</code> موجودی کاربر <code>{uid}</code> را "
                 f"از {current:,} به {new_balance:,} تومان تغییر داد.",
             )
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as e:  # noqa: BLE001
+            logging.warning("notice to main admin about sub-admin balance change failed: %s", e)
+    _kb = get_admin_main_keyboard(message.from_user.id)
+    if txid:  # دکمهٔ اختیاری: همین تغییر در آمار واریز هم لحاظ شود (مثلاً اصلاح یک تایید شارژِ اشتباه)
+        _kb = InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="📊 لحاظ در آمار واریز", callback_data=f"adjstat_{txid}")]]
+            + list(_kb.inline_keyboard)
+        )
     await message.answer(
-        f"✅ موجودی کاربر <code>{uid}</code> از {current:,} به {new_balance:,} تغییر یافت.",
-        reply_markup=get_admin_main_keyboard(message.from_user.id),
+        f"✅ موجودی کاربر <code>{uid}</code> از {current:,} به {new_balance:,} تغییر یافت.\n"
+        "اگر این تغییر اصلاحِ یک تایید شارژ اشتباه است، دکمهٔ «لحاظ در آمار واریز» را بزن تا آمار کلی هم درست شود.",
+        reply_markup=_kb,
     )
     try:
         await message.bot.send_message(
             chat_id=uid, text=f"💰 موجودی کیف پول شما توسط پشتیبانی تغییر کرد.\nموجودی فعلی: {new_balance:,} تومان"
         )
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as e:  # noqa: BLE001
+        logging.warning("balance-change notice to user %s failed: %s", uid, e)
+
+
+@dp.callback_query(F.data.regexp(r"^adjstat_\d+$"), Perm("balance"))
+async def adjust_stat_toggle(call: types.CallbackQuery):
+    """روشن/خاموش‌کردن لحاظ‌شدن یک تغییر دستی موجودی در آمار واریز (قابل برگشت)."""
+    txid = int(call.data.split("_")[1])
+    with SessionLocal() as s:
+        tx = s.get(WalletTx, txid)
+        if tx is None or tx.reason not in ("admin_adjust", ADJ_STAT):
+            await call.answer("این تغییر پیدا نشد.", show_alert=True)
+            return
+        on = tx.reason != ADJ_STAT
+        tx.reason = ADJ_STAT if on else "admin_adjust"
+        delta, tuid = int(tx.delta or 0), tx.user_id
+        s.commit()
+    log_action(call.from_user.id, f"{'لحاظ' if on else 'لغو لحاظ'} تغییر موجودی کاربر {tuid} ({delta:+,}) در آمار واریز")
+    await call.answer(
+        f"✅ {delta:+,} تومان در آمار واریز لحاظ شد." if on else "↩️ از آمار واریز خارج شد.", show_alert=True
+    )
+    try:
+        rest = list(call.message.reply_markup.inline_keyboard[1:]) if call.message.reply_markup else []
+        label = "✅ در آمار لحاظ شد (لغو)" if on else "📊 لحاظ در آمار واریز"
+        await call.message.edit_reply_markup(
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text=label, callback_data=f"adjstat_{txid}")]] + rest
+            )
+        )
+    except Exception as e:  # noqa: BLE001
+        logging.warning("adjstat markup update failed: %s", e)
 
 
 # --- پیام خصوصی و یادداشت ---
@@ -4813,6 +6974,7 @@ async def admin_ticket_view(call: types.CallbackQuery):
             [b(text="💬 پاسخ", callback_data=f"ticket_reply_{tid}"), b(text="✅ بستن", callback_data=f"ticket_close_{tid}")],
         ]
         + canned_rows(tid)
+        + ai_draft_rows(tid)
         + [[b(text="🔙 لیست تیکت‌ها", callback_data="admin_tickets")]]
     )
     await edit_or_send(call, out[:4000], markup)
@@ -4889,8 +7051,8 @@ async def ticket_close(call: types.CallbackQuery):
     await append_status(call, f"✅ تیکت #{tid} بسته شد.", get_admin_main_keyboard(call.from_user.id))
     try:
         await call.bot.send_message(chat_id=uid, text=f"✅ تیکت #{tid} شما بسته شد. در صورت نیاز تیکت جدید ثبت کنید.")
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as e:  # noqa: BLE001
+        logging.warning("ticket-closed notice to user %s failed: %s", uid, e)
 
 
 # ---------------------------------------------------------------------------
@@ -4924,10 +7086,126 @@ def _excl_note():
     return f"\n\n🚫 {n} کاربر از محاسبات این گزارش کنار گذاشته شده‌اند." if n else ""
 
 
+ADJ_STAT = "admin_adjust_stat"  # تغییر دستی موجودی که ادمین خواسته در آمار «واریز» لحاظ شود (مثبت یا منفی)
+
+
+# اعتبار رایگان: افزایش موجودی که پول واقعی کاربر نیست (برای جدا کردن «واریز واقعی» از «اعتبار هدیه»)
+FREE_CREDIT_REASONS = (
+    "charge_bonus", "referral_reward", "invitee_reward", "club_redeem", "delay_compensation", "gift_code", "lottery",
+    "agent_commission", "admin_gift_all", "start_gift",
+)
+STAT_FOOTER = "ℹ️ <b>فروش ≠ واریز:</b> پرداخت از کیف پول در «فروش» حساب می‌شود ولی در «واریز» نه (پولش هنگام شارژ ثبت شده است)."
+
+
+def club_redeem_sum(s, start_iso, end_iso):
+    """مجموع اعتبار حاصل از تبدیل امتیاز باشگاه در [start_iso, end_iso) — زیرمجموعهٔ free_credit_sum (جمع جداگانه نیست)."""
+    q = s.query(func.coalesce(func.sum(WalletTx.delta), 0)).filter(
+        WalletTx.reason == "club_redeem", WalletTx.delta > 0,
+        WalletTx.created_iso >= start_iso, WalletTx.created_iso < end_iso,
+    )
+    ids = report_excluded_ids()
+    if ids:
+        q = q.filter(WalletTx.user_id.notin_(ids))
+    return int(q.scalar() or 0)
+
+
+def free_credit_sum(s, start_iso, end_iso):
+    """مجموع اعتبار رایگان اعطاشده (هدیه/پاداش/جبران/قرعه…) در بازهٔ [start_iso, end_iso)."""
+    q = s.query(func.coalesce(func.sum(WalletTx.delta), 0)).filter(
+        WalletTx.reason.in_(FREE_CREDIT_REASONS), WalletTx.delta > 0,
+        WalletTx.created_iso >= start_iso, WalletTx.created_iso < end_iso,
+    )
+    ids = report_excluded_ids()
+    if ids:
+        q = q.filter(WalletTx.user_id.notin_(ids))
+    return int(q.scalar() or 0)
+
+
+def _greg_month_range(jy, jm):
+    """بازهٔ [شروع، پایان) ماه شمسی به تاریخ میلادی ISO."""
+    start = jdatetime.date(jy, jm, 1).togregorian()
+    ny, nm = (jy + 1, 1) if jm == 12 else (jy, jm + 1)
+    end = jdatetime.date(ny, nm, 1).togregorian()
+    return start.isoformat(), end.isoformat()
+
+
+def stat_adjust_sum(s, start_iso, end_iso):
+    """مجموع اصلاح‌های دستیِ علامت‌خورده برای آمار واریز در بازهٔ [start_iso, end_iso) (تاریخ میلادی)."""
+    q = s.query(func.coalesce(func.sum(WalletTx.delta), 0)).filter(
+        WalletTx.reason == ADJ_STAT, WalletTx.created_iso >= start_iso, WalletTx.created_iso < end_iso
+    )
+    ids = report_excluded_ids()
+    if ids:
+        q = q.filter(WalletTx.user_id.notin_(ids))
+    return int(q.scalar() or 0)
+
+
+# --- بازگشت وجه سرویس‌های حذف‌شده (فروش خالص) ---
+# مدل: فروش قبلی دست نمی‌خورد (فروش ناخالص). بازگشت وجه یک رویداد منفیِ جدا در تاریخ خودش است
+# (WalletTx با دلیل service_refund) و «فروش خالص = ناخالص − بازگشت وجه». «واریز واقعی» اصلاً تغییر نمی‌کند.
+def svc_refund_rows(s, start_iso=None, end_iso=None):
+    """[(user_id, مبلغ, کامل؟, نام پلن)] بازگشت‌های وجه در بازهٔ [start_iso, end_iso) (تاریخ میلادی)؛ کاربران خارج از گزارش حذف می‌شوند."""
+    q = s.query(WalletTx.user_id, WalletTx.delta, WalletTx.ref).filter(WalletTx.reason == "service_refund", WalletTx.delta > 0)
+    if start_iso:
+        q = q.filter(WalletTx.created_iso >= start_iso)
+    if end_iso:
+        q = q.filter(WalletTx.created_iso < end_iso)
+    ids = report_excluded_ids()
+    if ids:
+        q = q.filter(WalletTx.user_id.notin_(ids))
+    out = []
+    for uid, delta, ref in q.all():
+        parts = (ref or "").split("|", 2)
+        full = len(parts) > 1 and parts[1] == "1"
+        out.append((uid, int(delta or 0), full, parts[2] if len(parts) > 2 else ""))
+    return out
+
+
+def svc_refund_sum(s, start_iso=None, end_iso=None):
+    """(مجموع مبلغ بازگشتی, تعداد بازگشت کامل)"""
+    rows = svc_refund_rows(s, start_iso, end_iso)
+    return sum(r[1] for r in rows), sum(1 for r in rows if r[2])
+
+
+def _prefix_iso_range(prefix):
+    """پیشوند تاریخ شمسی (YYYY/MM/DD یا YYYY/MM) ← بازهٔ [شروع، پایان) میلادی."""
+    try:
+        parts = [int(x) for x in prefix.split("/")]
+        if len(parts) == 3:
+            d = jdatetime.date(*parts).togregorian()
+            return d.isoformat(), (d + timedelta(days=1)).isoformat()
+        if len(parts) == 2:
+            return _greg_month_range(parts[0], parts[1])
+    except (ValueError, TypeError):
+        pass
+    return None
+
+
+def svc_refund_for_prefixes(s, prefixes):
+    amt, full = 0, 0
+    for p in prefixes:
+        r = _prefix_iso_range(p)
+        if r:
+            a, f = svc_refund_sum(s, r[0], r[1])
+            amt += a
+            full += f
+    return amt, full
+
+
+def refund_lines(refund_today, refund_month, refund_total, net_today, net_month, net_total):
+    """خطوط «بازگشت وجه / فروش خالص» برای آمار کلی؛ اگر هیچ بازگشتی ثبت نشده باشد خالی است."""
+    if not refund_total:
+        return ""
+    return (
+        f"↩️ <b>بازگشت وجه سرویس‌های حذف‌شده:</b> امروز {refund_today:,} | ماه {refund_month:,} | کل {refund_total:,} تومان\n"
+        f"💎 <b>فروش خالص</b> (ناخالص − بازگشت وجه): امروز {net_today:,} | ماه {net_month:,} | کل {net_total:,} تومان\n"
+    )
+
+
 def stats_numbers():
     today = jalali_today().strftime("%Y/%m/%d")
     month = jalali_today().strftime("%Y/%m")
-    sale_types = ["buy", "renew"]
+    sale_types = list(SALE_TYPES)
     with SessionLocal() as s:
         def revenue(*extra):
             q = s.query(func.coalesce(func.sum(Request.price), 0)).filter(
@@ -4941,12 +7219,44 @@ def stats_numbers():
             )
             return int(q.scalar() or 0)
 
-        charged_today = int(
-            s.query(func.coalesce(func.sum(Request.price), 0))
-            .filter(Request.status == "answered", Request.req_type == "charge", *_excl(), Request.answered_at.like(f"{today}%"))
-            .scalar() or 0
-        )
+        def charged(*extra):  # شارژهای تأییدشدهٔ کیف پول (پول واقعی واردشده به حساب)
+            q = s.query(func.coalesce(func.sum(Request.price), 0)).filter(
+                Request.status == "answered", Request.req_type == "charge", *_excl(), *extra
+            )
+            return int(q.scalar() or 0)
+
+        def card_sales(*extra):  # خریدهای مستقیم با کارت؛ خرید از کیف پول پول تازه نیست و اینجا نمی‌آید
+            q = s.query(func.coalesce(func.sum(Request.price), 0)).filter(
+                Request.status == "answered", Request.req_type.in_(sale_types), *_excl(),
+                or_(Request.paid_wallet.is_(False), Request.paid_wallet.is_(None)), *extra
+            )
+            return int(q.scalar() or 0)
+
+        charged_today = charged(Request.answered_at.like(f"{today}%"))
+        charged_month = charged(Request.answered_at.like(f"{month}%"))
+        card_today = card_sales(Request.answered_at.like(f"{today}%"))
+        card_month = card_sales(Request.answered_at.like(f"{month}%"))
+        _d0 = today_iran()
+        adj_today = stat_adjust_sum(s, _d0.isoformat(), (_d0 + timedelta(days=1)).isoformat())
+        _jt = jalali_today()
+        adj_month = stat_adjust_sum(s, *_greg_month_range(_jt.year, _jt.month))
+        free_today = free_credit_sum(s, _d0.isoformat(), (_d0 + timedelta(days=1)).isoformat())
+        free_month = free_credit_sum(s, *_greg_month_range(_jt.year, _jt.month))
+        day_rev_v = revenue(Request.answered_at.like(f"{today}%"))
+        month_rev_v = revenue(Request.answered_at.like(f"{month}%"))
+        refund_today, _rf_full_today = svc_refund_sum(s, _d0.isoformat(), (_d0 + timedelta(days=1)).isoformat())
+        refund_month, _rf_full_month = svc_refund_sum(s, *_greg_month_range(_jt.year, _jt.month))
+        refund_total, _rf_full_total = svc_refund_sum(s)
         return dict(
+            refund_today=refund_today, refund_month=refund_month, refund_total=refund_total,
+            net_day_rev=day_rev_v - refund_today, net_month_rev=month_rev_v - refund_month,
+            net_total_rev=revenue() - refund_total,
+            day_sales_net=sales_count(Request.answered_at.like(f"{today}%")) - _rf_full_today,
+            adj_today=adj_today, adj_month=adj_month,
+            free_today=free_today, free_month=free_month,
+            wallet_sales_today=day_rev_v - card_today, wallet_sales_month=month_rev_v - card_month,
+            deposit_today=charged_today + card_today + adj_today,
+            deposit_month=charged_month + card_month + adj_month,
             today=today, month=month,
             total_users=s.query(func.count(User.user_id)).scalar(),
             new_today=s.query(func.count(User.user_id)).filter(User.joined_at == today_iran().isoformat()).scalar(),
@@ -4954,7 +7264,8 @@ def stats_numbers():
             total_rev=revenue(), month_rev=revenue(Request.answered_at.like(f"{month}%")),
             day_rev=revenue(Request.answered_at.like(f"{today}%")),
             day_sales=sales_count(Request.answered_at.like(f"{today}%")),
-            charged_today=charged_today,
+            charged_today=charged_today, charged_month=charged_month,
+            card_today=card_today, card_month=card_month,
             unanswered=s.query(func.count(Request.id)).filter(Request.status == "unanswered").scalar(),
             processed=s.query(func.count(Request.id)).filter(Request.status != "unanswered").scalar(),
             open_tickets=s.query(func.count(Ticket.id)).filter(Ticket.status == "open").scalar(),
@@ -4966,14 +7277,39 @@ def stats_numbers():
 @dp.callback_query(F.data == "admin_sales_stats", Perm("stats"))
 async def admin_sales_stats_handler(call: types.CallbackQuery):
     await call.answer()
+    lv_clear_origin(call.from_user.id)
     n = stats_numbers()
+    with SessionLocal() as _s:
+        _d0 = today_iran()
+        _jt = jalali_today()
+        _ma, _mz = _greg_month_range(_jt.year, _jt.month)
+        pts_today = club_redeem_sum(_s, _d0.isoformat(), (_d0 + timedelta(days=1)).isoformat())
+        pts_month = club_redeem_sum(_s, _ma, _mz)
+    adj_d = f"   └ ✏️ اصلاح دستی ادمین: {n['adj_today']:+,}\n" if n["adj_today"] else ""
+    adj_m = f" + اصلاح دستی {n['adj_month']:+,}" if n["adj_month"] else ""
     out = (
         "📊 <b>آمار جامع و وضعیت درخواست‌ها:</b>\n\n"
         f"👥 کل کاربران: {n['total_users']} (امروز جدید: {n['new_today']})\n"
         f"📦 کل سرویس‌های فعال: {n['configs']}\n"
-        f"💰 درآمد کل: {n['total_rev']:,} تومان\n\n"
-        f"📅 <b>ماه جاری ({n['month']}):</b> {n['month_rev']:,} تومان\n"
-        f"☀️ <b>امروز ({n['today']}):</b> {n['day_rev']:,} تومان در {n['day_sales']} فروش\n\n"
+        f"🛒 ارزش کل فروش: {n['total_rev']:,} تومان\n\n"
+        f"📅 <b>ارزش فروش ماه جاری ({n['month']}):</b> {n['month_rev']:,} تومان\n"
+        f"   ├ 💳 با کارت: {n['card_month']:,}\n"
+        f"   └ 👛 از کیف پول: {n['wallet_sales_month']:,}\n"
+        f"☀️ <b>ارزش فروش امروز ({n['today']}):</b> {n['day_rev']:,} تومان در {n['day_sales']} فروش\n"
+        f"   ├ 💳 با کارت: {n['card_today']:,}\n"
+        f"   └ 👛 از کیف پول: {n['wallet_sales_today']:,}\n\n"
+        + refund_lines(n["refund_today"], n["refund_month"], n["refund_total"], n["net_day_rev"], n["net_month_rev"], n["net_total_rev"])
+        + ("\n" if n["refund_total"] else "")
+        + f"🏦 <b>واریز واقعی امروز:</b> {n['deposit_today']:,} تومان\n"
+        f"   ├ 💳 شارژ کیف پول: {n['charged_today']:,}\n"
+        f"   {'├' if adj_d else '└'} 🛒 خرید مستقیم با کارت: {n['card_today']:,}\n"
+        + adj_d +
+        f"🏦 <b>واریز این ماه:</b> {n['deposit_month']:,} تومان "
+        f"(شارژ {n['charged_month']:,} + خرید مستقیم {n['card_month']:,}{adj_m})\n"
+        f"🎁 <b>اعتبار رایگان اعطاشده:</b> امروز {n['free_today']:,} | ماه {n['free_month']:,} تومان "
+        "(هدیه، دعوت، جبران، قرعه، بونوس شارژ — پول واقعی نیست)\n"
+        f"   └ ⭐ که از این مقدار، تبدیل امتیاز باشگاه: امروز {pts_today:,} | ماه {pts_month:,} تومان\n"
+        + STAT_FOOTER + "\n\n"
         f"🔴 در انتظار پاسخ: {n['unanswered']}\n"
         f"🟢 بررسی‌شده: {n['processed']}\n"
         f"🎫 تیکت باز: {n['open_tickets']}\n"
@@ -4987,6 +7323,24 @@ async def admin_sales_stats_handler(call: types.CallbackQuery):
                 b(text="📈 نمودار هفتگی", callback_data="sreport_week"),
                 b(text="📈 نمودار ماهانه", callback_data="sreport_month"),
             ],
+            [b(text=f"🛒 تراکنش‌های کل فروش · {n['total_rev']:,}", callback_data="stl_rt_a_0")],
+            [
+                b(text=f"📅 فروش ماه · {n['month_rev']:,}", callback_data="stl_rm_a_0"),
+                b(text=f"☀️ فروش امروز · {n['day_rev']:,}", callback_data="stl_rd_a_0"),
+            ],
+            [
+                b(text=f"🏦 واریز امروز · {n['deposit_today']:,}", callback_data="stl_dd_a_0"),
+                b(text=f"🏦 واریز ماه · {n['deposit_month']:,}", callback_data="stl_dm_a_0"),
+            ],
+            [
+                b(text=f"🎁 رایگان امروز · {n['free_today']:,}", callback_data="stl_fd_a_0"),
+                b(text=f"🎁 رایگان ماه · {n['free_month']:,}", callback_data="stl_fm_a_0"),
+            ],
+            [
+                b(text=f"⭐ تبدیل امتیاز امروز · {pts_today:,}", callback_data="stl_pd_a_0"),
+                b(text=f"⭐ تبدیل امتیاز ماه · {pts_month:,}", callback_data="stl_pm_a_0"),
+            ],
+            [b(text="🛠 اصلاح شارژها", callback_data="cf_menu_0")],
             [b(text=f"🚫 کاربران خارج از گزارش ({len(report_excluded_ids())})", callback_data="rx_menu")],
             [b(text="🔙 بازگشت به پنل", callback_data="admin_home")],
         ]
@@ -4995,6 +7349,19 @@ async def admin_sales_stats_handler(call: types.CallbackQuery):
 
 
 SALE_TYPES = ["buy", "renew"]
+
+
+def _deposit_for_prefixes(s, prefixes):
+    """واریز واقعی بازه: شارژ تأییدشده + خرید مستقیم با کارت (بدون اصلاح دستی)."""
+    conds = or_(*[Request.answered_at.like(f"{p}%") for p in prefixes])
+    ch = s.query(func.coalesce(func.sum(Request.price), 0)).filter(
+        Request.status == "answered", Request.req_type == "charge", *_excl(), conds
+    ).scalar()
+    cd = s.query(func.coalesce(func.sum(Request.price), 0)).filter(
+        Request.status == "answered", Request.req_type.in_(SALE_TYPES), *_excl(),
+        or_(Request.paid_wallet.is_(False), Request.paid_wallet.is_(None)), conds,
+    ).scalar()
+    return int(ch or 0) + int(cd or 0)
 
 
 def _rev_for_prefixes(s, prefixes):
@@ -5033,9 +7400,11 @@ def build_sales_report(period):
 
     with SessionLocal() as s:
         series = []
+        dep_series = []
         for label, ps in buckets:
             total, cnt = _rev_for_prefixes(s, ps)
             series.append((label, total, cnt))
+            dep_series.append((label, _deposit_for_prefixes(s, ps)))
         cond = or_(*[Request.answered_at.like(f"{p}%") for p in rank_prefixes])
         base = (Request.status == "answered", Request.req_type.in_(SALE_TYPES), cond, *_excl())
         plans = (
@@ -5048,23 +7417,66 @@ def build_sales_report(period):
             .filter(*base).group_by(Request.user_id)
             .order_by(func.sum(Request.price).desc()).limit(5).all()
         )
+        # فروش خالص: بازگشت وجه‌ها از پلن/مشتری مربوط کم می‌شود و رتبه‌بندی دوباره مرتب می‌شود
+        _rf_rows = []
+        for _p in rank_prefixes:
+            _r = _prefix_iso_range(_p)
+            if _r:
+                _rf_rows += svc_refund_rows(s, _r[0], _r[1])
+        _rf_total_all, _rf_full_all = 0, 0
+        for _label, _ps in buckets:
+            _a, _f = svc_refund_for_prefixes(s, _ps)
+            _rf_total_all += _a
+            _rf_full_all += _f
+        if _rf_rows:
+            plans = (
+                s.query(Request.plan_name, func.count(Request.id), func.coalesce(func.sum(Request.price), 0))
+                .filter(*base).group_by(Request.plan_name).all()
+            )
+            custs = (
+                s.query(Request.user_id, func.count(Request.id), func.coalesce(func.sum(Request.price), 0))
+                .filter(*base).group_by(Request.user_id).all()
+            )
+            _pm = {(n or ""): [c, int(t)] for n, c, t in plans}
+            _cm = {u: [c, int(t)] for u, c, t in custs}
+            for _u, _amt, _full, _pn in _rf_rows:
+                if _pn in _pm:
+                    _pm[_pn][1] -= _amt
+                    _pm[_pn][0] -= 1 if _full else 0
+                if _u in _cm:
+                    _cm[_u][1] -= _amt
+                    _cm[_u][0] -= 1 if _full else 0
+            plans = [(n, v[0], v[1]) for n, v in sorted(_pm.items(), key=lambda kv: -kv[1][1])[:5]]
+            custs = [(u, v[0], v[1]) for u, v in sorted(_cm.items(), key=lambda kv: -kv[1][1])[:5]]
         names = {}
         if custs:
             for u in s.query(User).filter(User.user_id.in_([c[0] for c in custs])).all():
                 names[u.user_id] = user_display(u)
 
     maxv = max([v for _l, v, _c in series] + [0])
-    out = f"📈 <b>نمودار فروش {title}</b>\n\n"
+    out = f"📈 <b>نمودار {title}</b>\n\n🛒 <b>ارزش فروش</b> (کارت + کیف پول):\n"
     for label, v, c in series:
         out += f"<code>{label}</code> {_bar(v, maxv)} {v:,} ({c})\n"
-    out += f"\n💰 جمع: {sum(v for _l, v, _c in series):,} تومان | 🧾 {sum(c for _l, _v, c in series)} فروش\n"
+    out += f"💰 جمع ارزش فروش: {sum(v for _l, v, _c in series):,} تومان | 🧾 {sum(c for _l, _v, c in series)} فروش\n"
+    if _rf_total_all:
+        out += (
+            f"↩️ بازگشت وجه سرویس‌های حذف‌شده: {_rf_total_all:,} تومان\n"
+            f"💎 <b>فروش خالص:</b> {sum(v for _l, v, _c in series) - _rf_total_all:,} تومان | 🧾 {sum(c for _l, _v, c in series) - _rf_full_all} فروش\n"
+        )
+    maxd = max([v for _l, v in dep_series] + [0])
+    out += "\n🏦 <b>واریز واقعی</b> (شارژ + خرید مستقیم با کارت):\n"
+    for label, v in dep_series:
+        out += f"<code>{label}</code> {_bar(v, maxd)} {v:,}\n"
+    out += f"💵 جمع واریز واقعی: {sum(v for _l, v in dep_series):,} تومان\n"
+    out += "<i>فروش ≠ واریز؛ خرید از کیف پول در فروش می‌آید نه در واریز.</i>\n"
     scope = "۷ روز اخیر" if period == "week" else "ماه جاری"
-    out += f"\n🏆 <b>پرفروش‌ترین پلن‌ها ({scope}):</b>\n"
+    _net_note = " — خالص" if _rf_rows else ""
+    out += f"\n🏆 <b>پرفروش‌ترین پلن‌ها ({scope}{_net_note}):</b>\n"
     for i, (name, c, total) in enumerate(plans, 1):
         out += f"{i}. {esc(name or '')} — {c} فروش | {int(total):,}\n"
     if not plans:
         out += "—\n"
-    out += f"\n👑 <b>بهترین مشتری‌ها ({scope}):</b>\n"
+    out += f"\n👑 <b>بهترین مشتری‌ها ({scope}{_net_note}):</b>\n"
     for i, (uid, c, total) in enumerate(custs, 1):
         out += f"{i}. {esc(names.get(uid, str(uid)))} (<code>{uid}</code>) — {c} خرید | {int(total):,}\n"
     if not custs:
@@ -5090,8 +7502,313 @@ async def admin_sales_report(call: types.CallbackQuery):
     await edit_or_send(call, build_sales_report(period), markup)
 
 
+# ---------------------------------------------------------------------------
+# جزئیات تراکنش‌های «آمار کلی»
+# هر عدد آمار کلی یک دکمه دارد که دقیقاً همان ردیف‌هایی را نشان می‌دهد که در آن عدد جمع شده‌اند
+# (همان شرط‌های stats_numbers؛ بدون هیچ ذخیرهٔ جداگانه‌ای). پس هر تغییری از هر جای ربات
+# (اصلاح شارژ، لحاظ/لغو اصلاح دستی، کاربرِ خارج‌از‌گزارش، ...) هم در عدد و هم در این لیست اعمال می‌شود.
+# کلید kind:  rt کل فروش | rm فروش ماه | rd فروش امروز | dd واریز امروز | dm واریز ماه | fd رایگان امروز | fm رایگان ماه
+# کلید sub:   a همه | c کارت | w کیف پول | s شارژ کیف پول | j اصلاح دستی
+# ---------------------------------------------------------------------------
+STL_PAGE = 8
+STL_KINDS = ("rt", "rm", "rd", "dd", "dm", "fd", "fm", "pd", "pm")
+STL_TITLES = {
+    "rt": "🛒 ارزش کل فروش", "rm": "📅 ارزش فروش ماه جاری", "rd": "☀️ ارزش فروش امروز",
+    "dd": "🏦 واریز واقعی امروز", "dm": "🏦 واریز این ماه",
+    "fd": "🎁 اعتبار رایگان امروز", "fm": "🎁 اعتبار رایگان این ماه",
+    "pd": "⭐ تبدیل امتیاز به اعتبار — امروز", "pm": "⭐ تبدیل امتیاز به اعتبار — این ماه",
+}
+STL_SUBS = {
+    "sale": (("a", "همه"), ("c", "💳 کارت"), ("w", "👛 کیف پول")),
+    "dep": (("a", "همه"), ("s", "💳 شارژ"), ("c", "🛒 کارت"), ("j", "✏️ دستی")),
+    "free": (("a", "همه"),),
+    "pts": (("a", "همه"),),
+}
+# (kind, sub) → کلید معادل در stats_numbers برای تطبیق خودکار جمع لیست با عدد آمار کلی
+STL_CHECK = {
+    ("rt", "a"): "total_rev",
+    ("rm", "a"): "month_rev", ("rm", "c"): "card_month", ("rm", "w"): "wallet_sales_month",
+    ("rd", "a"): "day_rev", ("rd", "c"): "card_today", ("rd", "w"): "wallet_sales_today",
+    ("dd", "a"): "deposit_today", ("dd", "s"): "charged_today", ("dd", "c"): "card_today", ("dd", "j"): "adj_today",
+    ("dm", "a"): "deposit_month", ("dm", "s"): "charged_month", ("dm", "c"): "card_month", ("dm", "j"): "adj_month",
+    ("fd", "a"): "free_today", ("fm", "a"): "free_month",
+}
+
+
+def _stl_ref_total(kind, sub):
+    """عدد مرجع برای تطبیق، وقتی کلید stats_numbers ندارد (تبدیل امتیاز)."""
+    if kind in ("pd", "pm") and sub == "a":
+        _p, a, z = _stl_period(kind)
+        with SessionLocal() as s:
+            return club_redeem_sum(s, a, z)
+    return None
+STL_TYPE_LABEL = {"buy": "خرید", "renew": "تمدید", "addon": "افزونه", "charge": "شارژ کیف پول"}
+
+
+def _stl_group(kind):
+    return {"r": "sale", "d": "dep", "f": "free", "p": "pts"}[kind[0]]
+
+
+def _stl_period(kind):
+    """(پیشوند تاریخ شمسی برای Request.answered_at, شروع ISO, پایان ISO برای WalletTx) — مثل stats_numbers."""
+    if kind == "rt":
+        return None, None, None
+    jt = jalali_today()
+    d0 = today_iran()
+    if kind in ("rd", "dd", "fd", "pd"):
+        return jt.strftime("%Y/%m/%d"), d0.isoformat(), (d0 + timedelta(days=1)).isoformat()
+    a, z = _greg_month_range(jt.year, jt.month)
+    return jt.strftime("%Y/%m"), a, z
+
+
+def _stl_period_label(kind):
+    prefix, _a, _z = _stl_period(kind)
+    if kind == "rt":
+        return "از ابتدا"
+    return f"امروز {prefix}" if kind in ("rd", "dd", "fd", "pd") else f"ماه {prefix}"
+
+
+def _stl_card_cond():
+    return or_(Request.paid_wallet.is_(False), Request.paid_wallet.is_(None))
+
+
+def _stl_sale_conds(kind, sub):
+    """شرط‌های «ارزش فروش» (و «خرید مستقیم با کارت» برای sub=c) — عیناً مثل revenue()/card_sales()."""
+    prefix, _a, _z = _stl_period(kind)
+    conds = [Request.status == "answered", Request.req_type.in_(list(SALE_TYPES)), *_excl()]
+    if prefix:
+        conds.append(Request.answered_at.like(f"{prefix}%"))
+    if sub == "c":
+        conds.append(_stl_card_cond())
+    elif sub == "w":  # = فروش − کارت؛ یعنی paid_wallet روشن
+        conds.append(Request.paid_wallet.is_(True))
+    return conds
+
+
+def _stl_charge_conds(kind):
+    """شرط‌های «شارژ کیف پول» — عیناً مثل charged()."""
+    prefix, _a, _z = _stl_period(kind)
+    conds = [Request.status == "answered", Request.req_type == "charge", *_excl()]
+    if prefix:
+        conds.append(Request.answered_at.like(f"{prefix}%"))
+    return conds
+
+
+def _stl_tx_query(s, kind, what):
+    """ردیف‌های WalletTx برای اصلاح دستی (what='adj') یا اعتبار رایگان (what='free') — عیناً مثل stat_adjust_sum/free_credit_sum."""
+    _p, start_iso, end_iso = _stl_period(kind)
+    if what == "adj":
+        q = s.query(WalletTx).filter(WalletTx.reason == ADJ_STAT)
+    elif what == "pts":
+        q = s.query(WalletTx).filter(WalletTx.reason == "club_redeem", WalletTx.delta > 0)
+    else:
+        q = s.query(WalletTx).filter(WalletTx.reason.in_(FREE_CREDIT_REASONS), WalletTx.delta > 0)
+    q = q.filter(WalletTx.created_iso >= start_iso, WalletTx.created_iso < end_iso)
+    ids = report_excluded_ids()
+    if ids:
+        q = q.filter(WalletTx.user_id.notin_(ids))
+    return q
+
+
+def _stl_req_sortkey(answered_at):
+    """'1405/08/20 - 14:35:10' (شمسی) → '2026-11-11T14:35:10' برای مرتب‌سازی مشترک با WalletTx."""
+    try:
+        d, _, t = (answered_at or "").partition(" - ")
+        jy, jm, jd = [int(x) for x in d.strip().split("/")]
+        return f"{jdatetime.date(jy, jm, jd).togregorian().isoformat()}T{t.strip() or '00:00:00'}"
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _stl_tx_when(iso):
+    iso = iso or ""
+    return f"{jalali_from_iso(iso[:10])} - {iso[11:16]}".strip(" -") if iso else "—"
+
+
+def _stl_req_row(r):
+    kind_txt = STL_TYPE_LABEL.get(r.req_type, r.req_type or "")
+    if r.req_type == "charge":
+        icon, how = "💳", "شارژ کیف پول"
+    elif r.paid_wallet:
+        icon, how = "👛", f"{kind_txt} از کیف پول"
+    else:
+        icon, how = "💳", f"{kind_txt} با کارت"
+    return dict(
+        uid=r.user_id, amount=int(r.price or 0), when=r.answered_at or "—", ts=_stl_req_sortkey(r.answered_at),
+        src="charge" if r.req_type == "charge" else "card" if not r.paid_wallet else "wallet",
+        line=f"{icon} {how} · #{r.id}" + (f" · {esc(r.plan_name)}" if r.plan_name else ""), signed=False,
+    )
+
+
+def _stl_tx_row(t, what):
+    reason = (globals().get("WL_REASONS") or {}).get(t.reason, t.reason or "")
+    if what == "pts":
+        by_txt = " · توسط ادمین" if t.by else ""
+        line = f"⭐ تبدیل {esc(str(t.ref or '?'))} امتیاز{by_txt} · tx{t.id}"
+    elif what == "adj":
+        note = (t.ref or "")[len("statfix:"):] if (t.ref or "").startswith("statfix:") else ""
+        line = f"✏️ اصلاح دستی آمار · tx{t.id}" + (f" · {esc(note)}" if note else "")
+    else:
+        line = f"🎁 {esc(reason)} · tx{t.id}"
+    return dict(
+        uid=t.user_id, amount=int(t.delta or 0), when=_stl_tx_when(t.created_iso), ts=t.created_iso or "",
+        src="adj" if what == "adj" else "free", line=line, signed=(what == "adj"),
+    )
+
+
+def _stl_collect(kind, sub, page):
+    """(total, count, parts, rows_of_page, pages, page). parts فقط برای واریز-همه پر می‌شود."""
+    grp = _stl_group(kind)
+    parts = {}
+    with SessionLocal() as s:
+        if grp == "sale":  # تک‌منبعی: جمع و تعداد با SQL، صفحه‌بندی هم با SQL
+            conds = _stl_sale_conds(kind, sub)
+            total = int(s.query(func.coalesce(func.sum(Request.price), 0)).filter(*conds).scalar() or 0)
+            count = int(s.query(func.count(Request.id)).filter(*conds).scalar() or 0)
+            pages = max(1, (count + STL_PAGE - 1) // STL_PAGE)
+            page = min(max(0, page), pages - 1)
+            reqs = (
+                s.query(Request).filter(*conds)
+                .order_by(Request.answered_at.desc(), Request.id.desc())
+                .offset(page * STL_PAGE).limit(STL_PAGE).all()
+            )
+            return total, count, parts, [_stl_req_row(r) for r in reqs], pages, page
+        rows = []
+        if grp == "free":
+            rows += [_stl_tx_row(t, "free") for t in _stl_tx_query(s, kind, "free").all()]
+        elif grp == "pts":
+            rows += [_stl_tx_row(t, "pts") for t in _stl_tx_query(s, kind, "pts").all()]
+        else:
+            if sub in ("a", "s"):
+                prefix = _stl_charge_conds(kind)
+                rows += [_stl_req_row(r) for r in s.query(Request).filter(*prefix).all()]
+            if sub in ("a", "c"):
+                cond = [Request.status == "answered", Request.req_type.in_(list(SALE_TYPES)), *_excl(), _stl_card_cond()]
+                prefix_like = _stl_period(kind)[0]
+                if prefix_like:
+                    cond.append(Request.answered_at.like(f"{prefix_like}%"))
+                rows += [_stl_req_row(r) for r in s.query(Request).filter(*cond).all()]
+            if sub in ("a", "j"):
+                rows += [_stl_tx_row(t, "adj") for t in _stl_tx_query(s, kind, "adj").all()]
+    rows.sort(key=lambda r: r["ts"], reverse=True)
+    total = sum(r["amount"] for r in rows)
+    count = len(rows)
+    if grp == "dep" and sub == "a":
+        for r in rows:
+            parts[r["src"]] = parts.get(r["src"], 0) + r["amount"]
+    pages = max(1, (count + STL_PAGE - 1) // STL_PAGE)
+    page = min(max(0, page), pages - 1)
+    return total, count, parts, rows[page * STL_PAGE:(page + 1) * STL_PAGE], pages, page
+
+
+def _stl_view(kind, sub, page, viewer_id):
+    grp = _stl_group(kind)
+    if sub not in [k for k, _l in STL_SUBS[grp]]:
+        sub = "a"
+    total, count, parts, rows, pages, page = _stl_collect(kind, sub, page)
+    names = {}
+    uids = [r["uid"] for r in rows if r["uid"]]
+    if uids:
+        with SessionLocal() as s:
+            for u in s.query(User).filter(User.user_id.in_(uids)).all():
+                names[u.user_id] = user_display(u)
+
+    out = f"{STL_TITLES[kind]} <b>({_stl_period_label(kind)})</b>\n\n"
+    out += f"🧮 جمع این لیست: <b>{total:,}</b> تومان | {count} تراکنش\n"
+    if parts:
+        out += (
+            f"   ├ 💳 شارژ کیف پول: {parts.get('charge', 0):,}\n"
+            f"   ├ 🛒 خرید مستقیم با کارت: {parts.get('card', 0):,}\n"
+            f"   └ ✏️ اصلاح دستی: {parts.get('adj', 0):+,}\n"
+        )
+    # تطبیق خودکار با عدد آمار کلی (اگر روزی یکی از دو محاسبه عوض شود، همین‌جا دیده می‌شود)
+    key = STL_CHECK.get((kind, sub))
+    if key or _stl_ref_total(kind, sub) is not None:
+        try:
+            ref = stats_numbers()[key] if key else _stl_ref_total(kind, sub)
+            out += "✅ مطابق عدد آمار کلی\n" if int(ref) == int(total) else f"⚠️ اختلاف با آمار کلی: آمار کلی {int(ref):,} است\n"
+        except Exception as e:  # noqa: BLE001
+            logging.warning("stats detail check failed: %s", e)
+    out += f"\n📄 صفحه {page + 1} از {pages}\n\n"
+
+    can_users = has_perm(viewer_id, "users")
+    b = InlineKeyboardButton
+    kb = []
+    base = page * STL_PAGE
+    for i, r in enumerate(rows, start=base + 1):
+        uid = r["uid"]
+        amt = f"{r['amount']:+,}" if r["signed"] else f"{r['amount']:,}"
+        who = (
+            f"👤 {esc(names.get(uid, str(uid)))} (<code>{uid}</code>)" if uid
+            else "👤 بدون کاربر (اصلاح کلی آمار)"
+        )
+        out += f"<b>{i}.</b> {r['line']}\n   {who}\n   💰 {amt} تومان | 🗓 {r['when']}\n\n"
+        if uid and can_users:
+            kb.append([b(
+                text=f"👤 {names.get(uid, str(uid))[:20]} | {amt}",
+                callback_data=f"stu_{kind}_{sub}_{page}_{uid}",
+            )])
+    if not rows:
+        out += "تراکنشی در این بخش ثبت نشده است.\n"
+
+    nav = []
+    if page > 0:
+        nav.append(b(text="◀️ قبلی", callback_data=f"stl_{kind}_{sub}_{page - 1}"))
+    if page + 1 < pages:
+        nav.append(b(text="بعدی ▶️", callback_data=f"stl_{kind}_{sub}_{page + 1}"))
+    if nav:
+        kb.append(nav)
+    subs = STL_SUBS[grp]
+    if len(subs) > 1:
+        kb.append([b(text=("• " if k == sub else "") + lbl, callback_data=f"stl_{kind}_{k}_0") for k, lbl in subs])
+    if grp == "dep" and has_perm(viewer_id, "balance"):
+        kb.append([b(text="✏️ مدیریت اصلاح‌های دستی (لحاظ/لغو)", callback_data="cf_adjl")])
+    kb.append([b(text="🔄 بروزرسانی", callback_data=f"stl_{kind}_{sub}_{page}")])
+    kb.append([b(text="🔙 آمار کلی", callback_data="admin_sales_stats")])
+    return (out + _excl_note())[:4000], InlineKeyboardMarkup(inline_keyboard=kb)
+
+
+_STL_RE = "(?:" + "|".join(STL_KINDS) + ")"
+
+
+@dp.callback_query(F.data.regexp(rf"^stl_{_STL_RE}_[acswj]_\d+$"), Perm("stats"))
+async def stl_list_handler(call: types.CallbackQuery, state: FSMContext):
+    await call.answer()
+    await state.clear()
+    lv_clear_origin(call.from_user.id)  # برگشت از پنل کاربر تمام شد؛ مبدأ قبلی دیگر لازم نیست
+    _, kind, sub, page = call.data.split("_")
+    text_, markup = _stl_view(kind, sub, int(page), call.from_user.id)
+    await edit_or_send(call, text_, markup)
+
+
+@dp.callback_query(F.data.regexp(rf"^stu_{_STL_RE}_[acswj]_\d+_\d+$"), Perm("users"))
+async def stl_open_user(call: types.CallbackQuery):
+    """پنل کاربر از لیست تراکنش‌های آمار؛ دکمهٔ بازگشت به همان صفحهٔ لیست برمی‌گردد (و از آن به آمار کلی)."""
+    await call.answer()
+    _, kind, sub, page, uid = call.data.split("_")
+    back = f"stl_{kind}_{sub}_{page}"
+    _lv_origin[call.from_user.id] = (int(uid), back, time.time())
+    await _render_user_management(call, int(uid), back=back)
+
+
 # --- مدیریت کاربرانی که در حساب‌وکتاب گزارش‌ها نمی‌آیند ---
-def _rx_text_markup():
+# یک لیست مشترک (تنظیم report_excluded) از دو جا باز می‌شود: آمار کلی (origin="a") و سرویس‌های فعال (origin="s").
+# هر تغییر (افزودن/حذف) از هر دو طرف روی همان لیست اعمال می‌شود و در هر دو صفحه یکسان دیده می‌شود.
+_RX_SFX = {"a": "", "s": "_s"}
+_RX_BACK = {"a": "admin_sales_stats", "s": "admin_svcs_b"}
+
+
+class PermAny(BaseFilter):
+    def __init__(self, *perms: str):
+        self.perms = perms
+
+    async def __call__(self, event) -> bool:
+        u = getattr(event, "from_user", None)
+        return bool(u and any(has_perm(u.id, p) for p in self.perms))
+
+
+def _rx_text_markup(origin="a"):
+    sfx = _RX_SFX.get(origin, "")
     ids = sorted(report_excluded_ids())
     names = {}
     if ids:
@@ -5102,35 +7819,47 @@ def _rx_text_markup():
     out = (
         "🚫 <b>کاربران خارج از گزارش</b>\n\n"
         "خرید، تمدید و شارژِ این کاربران در آمار کلی، فروش روزانه، گزارش روزانه/هفتگی و نمودار ماهانه "
-        "(درآمد، تعداد فروش، پرفروش‌ترین پلن و بهترین مشتری) حساب نمی‌شود. "
-        "خود خرید و کیف پولشان هیچ تغییری نمی‌کند.\n\n"
+        "(درآمد، تعداد فروش، پرفروش‌ترین پلن و بهترین مشتری) حساب نمی‌شود و سرویس‌هایشان هم در لیست "
+        "«سرویس‌های فعال» نمایش داده نمی‌شود. خود خرید و کیف پولشان هیچ تغییری نمی‌کند.\n\n"
     )
     rows = []
     for uid in ids:
         nm = esc(names.get(uid, "—"))
         out += f"• <code>{uid}</code> {nm}\n"
-        rows.append([b(text=f"❌ حذف {uid}", callback_data=f"rx_del_{uid}")])
+        rows.append([
+            b(text=f"👤 {uid}", callback_data=f"rxu{sfx}_{uid}"),
+            b(text=f"❌ حذف {uid}", callback_data=f"rx_del{sfx}_{uid}"),
+        ])
     if not ids:
         out += "هنوز کسی ثبت نشده است.\n"
-    rows.append([b(text="➕ افزودن کاربر", callback_data="rx_add")])
-    rows.append([b(text="🔙 آمار کلی", callback_data="admin_sales_stats")])
+    rows.append([b(text="➕ افزودن کاربر", callback_data=f"rx_add{sfx}")])
+    rows.append([b(text="🔙 سرویس‌های فعال" if origin == "s" else "🔙 آمار کلی", callback_data=_RX_BACK[origin])])
     return out, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def _rx_menu(call, state, origin):
+    await state.clear()
+    await call.answer()
+    text_, markup = _rx_text_markup(origin)
+    await edit_or_send(call, text_, markup)
 
 
 @dp.callback_query(F.data == "rx_menu", Perm("stats"))
 async def rx_menu_handler(call: types.CallbackQuery, state: FSMContext):
-    await state.clear()
-    await call.answer()
-    text_, markup = _rx_text_markup()
-    await edit_or_send(call, text_, markup)
+    await _rx_menu(call, state, "a")
 
 
-@dp.callback_query(F.data == "rx_add", Perm("stats"))
-async def rx_add_handler(call: types.CallbackQuery, state: FSMContext):
+@dp.callback_query(F.data == "rx_menu_s", Perm("users"))
+async def rx_menu_s_handler(call: types.CallbackQuery, state: FSMContext):
+    await _rx_menu(call, state, "s")
+
+
+async def _rx_add_prompt(call, state, origin):
     await call.answer()
     await state.set_state(RXState.waiting_id)
+    await state.update_data(rx_origin=origin)
     markup = InlineKeyboardMarkup(
-        inline_keyboard=[[InlineKeyboardButton(text="🔙 انصراف", callback_data="rx_menu")]]
+        inline_keyboard=[[InlineKeyboardButton(text="🔙 انصراف", callback_data="rx_menu" + _RX_SFX[origin])]]
     )
     await edit_or_send(
         call,
@@ -5140,7 +7869,17 @@ async def rx_add_handler(call: types.CallbackQuery, state: FSMContext):
     )
 
 
-@dp.message(RXState.waiting_id, Perm("stats"))
+@dp.callback_query(F.data == "rx_add", Perm("stats"))
+async def rx_add_handler(call: types.CallbackQuery, state: FSMContext):
+    await _rx_add_prompt(call, state, "a")
+
+
+@dp.callback_query(F.data == "rx_add_s", Perm("users"))
+async def rx_add_s_handler(call: types.CallbackQuery, state: FSMContext):
+    await _rx_add_prompt(call, state, "s")
+
+
+@dp.message(RXState.waiting_id, PermAny("stats", "users"))
 async def rx_add_save(message: types.Message, state: FSMContext):
     found = set()
     fwd = getattr(message, "forward_from", None)
@@ -5153,18 +7892,18 @@ async def rx_add_save(message: types.Message, state: FSMContext):
     if not found:
         await message.answer("آیدی عددی معتبر پیدا نشد. دوباره بفرستید یا «🔙 انصراف» را بزنید.")
         return
+    origin = (await state.get_data()).get("rx_origin", "a")
     ids = report_excluded_ids() | found
     _save_excluded(ids)
     await state.clear()
     log_action(message.from_user.id, "افزودن به لیست خارج از گزارش: " + ", ".join(str(i) for i in sorted(found)))
-    text_, markup = _rx_text_markup()
+    text_, markup = _rx_text_markup(origin)
     await message.answer("✅ ثبت شد.\n\n" + text_, reply_markup=markup)
 
 
-@dp.callback_query(F.data.startswith("rx_del_"), Perm("stats"))
-async def rx_del_handler(call: types.CallbackQuery):
+async def _rx_del(call, origin):
     try:
-        uid = int(call.data.split("_")[2])
+        uid = int(call.data.split("_")[-1])
     except (IndexError, ValueError):
         await call.answer()
         return
@@ -5173,19 +7912,56 @@ async def rx_del_handler(call: types.CallbackQuery):
     _save_excluded(ids)
     log_action(call.from_user.id, f"حذف از لیست خارج از گزارش: {uid}")
     await call.answer("از لیست حذف شد.")
-    text_, markup = _rx_text_markup()
+    text_, markup = _rx_text_markup(origin)
     await edit_or_send(call, text_, markup)
+
+
+@dp.callback_query(F.data.regexp(r"^rx_del_-?\d+$"), Perm("stats"))
+async def rx_del_handler(call: types.CallbackQuery):
+    await _rx_del(call, "a")
+
+
+@dp.callback_query(F.data.regexp(r"^rx_del_s_-?\d+$"), Perm("users"))
+async def rx_del_s_handler(call: types.CallbackQuery):
+    await _rx_del(call, "s")
+
+
+async def _rx_open_user(call, origin):
+    await call.answer()
+    uid = int(call.data.split("_")[-1])
+    back = "rx_menu" + _RX_SFX[origin]
+    _lv_origin[call.from_user.id] = (uid, back, time.time())
+    await _render_user_management(call, uid, back=back)
+
+
+@dp.callback_query(F.data.regexp(r"^rxu_-?\d+$"), Perm("users"))
+async def rx_open_user_handler(call: types.CallbackQuery):
+    await _rx_open_user(call, "a")
+
+
+@dp.callback_query(F.data.regexp(r"^rxu_s_-?\d+$"), Perm("users"))
+async def rx_open_user_s_handler(call: types.CallbackQuery):
+    await _rx_open_user(call, "s")
 
 
 def daily_report_text():
     n = stats_numbers()
     return (
         f"📋 <b>گزارش روزانه {n['today']}</b>\n\n"
-        f"💰 فروش امروز: {n['day_sales']} سفارش | {n['day_rev']:,} تومان\n"
-        f"💳 شارژ کیف پول امروز: {n['charged_today']:,} تومان\n"
+        f"🛒 <b>ارزش فروش امروز:</b> {n['day_sales']} سفارش | {n['day_rev']:,} تومان\n"
+        f"   ├ 💳 با کارت: {n['card_today']:,}\n"
+        f"   └ 👛 از کیف پول: {n['wallet_sales_today']:,}\n"
+        + (f"↩️ <b>بازگشت وجه سرویس حذف‌شده امروز:</b> {n['refund_today']:,} تومان\n💎 <b>فروش خالص امروز:</b> {n['net_day_rev']:,} تومان\n" if n["refund_today"] else "")
+        + f"🏦 <b>واریز واقعی امروز:</b> {n['deposit_today']:,} تومان\n"
+        f"   ├ 💳 شارژ کیف پول: {n['charged_today']:,}\n"
+        f"   └ 🛒 خرید مستقیم با کارت: {n['card_today']:,}"
+        + (f"\n   ✏️ اصلاح دستی: {n['adj_today']:+,}" if n["adj_today"] else "") + "\n"
+        f"🎁 اعتبار رایگان اعطاشده امروز: {n['free_today']:,} تومان\n"
         f"👥 کاربر جدید: {n['new_today']} | کل کاربران: {n['total_users']}\n"
         f"🔴 درخواست در انتظار: {n['unanswered']}\n"
-        f"🎫 تیکت باز: {n['open_tickets']}"
+        f"🎫 تیکت باز: {n['open_tickets']}\n"
+        + _daily_extra_lines() + "\n"
+        + STAT_FOOTER
         + _excl_note()
     )
 
@@ -5367,6 +8143,8 @@ async def admin_broadcast_start_handler(call: types.CallbackQuery, state: FSMCon
         counts = {k: len(segment_user_ids(s, k)) for k in bc_segments()}
     rows = [[b(text=f"{label} ({counts[k]})", callback_data=f"bcseg_{k}")] for k, label in bc_segments().items()]
     rows.append([b(text="⏰ پیام‌های زمان‌بندی‌شده", callback_data="bc_scheduled")])
+    if is_main(call.from_user.id):
+        rows.append([b(text="🎁 هدیه شارژ همگانی", callback_data="gfa_start")])
     rows.append([b(text="🔙 بازگشت به پنل", callback_data="admin_home")])
     await edit_or_send(
         call, "📢 <b>پیام همگانی</b>\n\nگروه مخاطب را انتخاب کنید:", InlineKeyboardMarkup(inline_keyboard=rows)
@@ -5425,6 +8203,616 @@ async def process_broadcast_handler(message: types.Message, state: FSMContext):
         f"پیام دریافت شد. مخاطب: <b>{esc(bc_segments().get(seg, seg))}</b> ({count} نفر)\nچطور ارسال شود؟",
         reply_markup=bc_options_markup(can_photo),
     )
+
+
+# ---------------------------------------------------------------------------
+# هدیه شارژ همگانی (فقط ادمین اصلی)
+# ---------------------------------------------------------------------------
+GIFT_ALL_REASON = "admin_gift_all"
+GIFT_ALL_MIN = 1000
+GIFT_ALL_MAX = 100_000_000
+_gift_all_running = {"v": False}
+
+
+def _gift_all_credit_batch(uids, amount, cid, admin_id):
+    """یک دسته کاربر را شارژ می‌کند (هر کاربر تراکنش جدا). [(uid, مبلغ واقعی، موجودی جدید)] برمی‌گرداند.
+    اگر کاربری قبلاً با همین cid شارژ شده باشد رد می‌شود؛ پس ری‌استارت/کلیک دوباره دوبل شارژ نمی‌کند."""
+    out = []
+    with SessionLocal() as s:
+        done = {
+            r[0]
+            for r in s.query(WalletTx.user_id)
+            .filter(WalletTx.reason == GIFT_ALL_REASON, WalletTx.ref == cid, WalletTx.user_id.in_(uids))
+            .all()
+        }
+    for uid in uids:
+        if uid in done:
+            continue
+        try:
+            with SessionLocal() as s:
+                u = get_or_create_user(s, uid, lock=True)
+                before = u.balance or 0
+                after = min(MAX_BALANCE, before + amount)
+                if after <= before:
+                    continue
+                u.balance = after
+                wlog(s, uid, before, after, GIFT_ALL_REASON, cid, admin_id)
+                s.commit()
+                out.append((uid, after - before, after))
+        except Exception as e:  # noqa: BLE001
+            logging.warning("gift_all credit failed for %s: %s", uid, e)
+    return out
+
+
+async def _run_gift_all(bot, report_chat, admin_id, seg, amount, note):
+    cid = f"G{int(time.time())}"
+    seg_name = bc_segments().get(seg, seg)
+    credited = notified = blocked = skipped = 0
+    total = 0
+    try:
+        with SessionLocal() as s:
+            ids = segment_user_ids(s, seg, promo=False)  # هدیه است نه تبلیغ؛ promo_off هم می‌گیرند
+        for i in range(0, len(ids), 100):
+            batch = ids[i : i + 100]
+            res = await asyncio.to_thread(_gift_all_credit_batch, batch, amount, cid, admin_id)
+            skipped += len(batch) - len(res)
+            for uid, got, bal in res:
+                credited += 1
+                total += got
+                text_ = (
+                    "🎁 <b>هدیه از طرف مدیریت!</b>\n"
+                    + (f"{esc(note)}\n\n" if note else "\n")
+                    + f"➕ {got:,} تومان به کیف پول شما اضافه شد.\n" + expiry_note(GIFT_ALL_REASON) + f"💳 موجودی فعلی: {bal:,} تومان"
+                )
+                if await gsend(bot, uid, text_):
+                    notified += 1
+                else:
+                    blocked += 1
+                await asyncio.sleep(0.05)
+        log_action(admin_id, f"هدیه شارژ همگانی ({seg_name}): {credited} نفر × {amount:,} = {total:,} تومان [{cid}]")
+        await bot.send_message(
+            chat_id=report_chat,
+            text=(
+                f"✅ <b>هدیه شارژ همگانی انجام شد</b>\n\n"
+                f"👥 گروه: {esc(seg_name)}\n"
+                f"💳 شارژ‌شده: {credited} نفر\n"
+                f"💰 جمع کل هدیه: {total:,} تومان\n"
+                f"📨 پیام رسید به: {notified} نفر\n"
+                f"🚫 پیام نرسید (بلاک/خطا): {blocked} نفر (موجودی‌شان شارژ شده)\n"
+                f"⏭ ردشده (سقف موجودی / قبلاً شارژ‌شده): {skipped}\n"
+                f"🔖 شناسه: <code>{cid}</code>"
+            ),
+            reply_markup=get_admin_main_keyboard(admin_id),
+        )
+    except Exception as e:  # noqa: BLE001
+        logging.error("gift_all failed: %s", e)
+        try:
+            await bot.send_message(
+                chat_id=report_chat,
+                text=f"⚠️ هدیه همگانی نیمه‌کاره ماند. تا اینجا {credited} نفر شارژ شدند.\nشناسه: <code>{cid}</code>\nخطا: {esc(str(e))[:200]}",
+            )
+        except Exception:  # noqa: BLE001
+            pass
+    finally:
+        _gift_all_running["v"] = False
+
+
+def _gfa_cancel_markup():
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="❌ انصراف", callback_data="admin_broadcast_start")]])
+
+
+@dp.callback_query(F.data == "gfa_start", MainAdmin())
+async def gift_all_start(call: types.CallbackQuery, state: FSMContext):
+    await call.answer()
+    await state.clear()
+    b = InlineKeyboardButton
+    with SessionLocal() as s:
+        counts = {k: len(segment_user_ids(s, k, promo=False)) for k in bc_segments()}
+    rows = [[b(text=f"{label} ({counts[k]})", callback_data=f"gfaseg_{k}")] for k, label in bc_segments().items()]
+    rows.append([b(text="📋 کمپین‌های هدیه / برگشت", callback_data="gfal")])
+    rows.append([b(text="🔙 بازگشت", callback_data="admin_broadcast_start")])
+    await edit_or_send(
+        call,
+        "🎁 <b>هدیه شارژ همگانی</b>\n\nگروه دریافت‌کننده را انتخاب کنید:",
+        InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+
+
+@dp.callback_query(F.data.startswith("gfaseg_"), MainAdmin())
+async def gift_all_segment(call: types.CallbackQuery, state: FSMContext):
+    await call.answer()
+    seg = call.data.split("_", 1)[1]
+    if seg not in bc_segments():
+        return
+    await state.set_state(PaymentState.gift_all_amount)
+    await state.update_data(gfa_seg=seg)
+    await edit_or_send(
+        call,
+        f"🎁 گروه: <b>{esc(bc_segments()[seg])}</b>\n\nمبلغ هدیه برای <b>هر نفر</b> را به تومان وارد کنید "
+        f"(حداقل {GIFT_ALL_MIN:,} و حداکثر {GIFT_ALL_MAX:,}):",
+        _gfa_cancel_markup(),
+    )
+
+
+@dp.message(PaymentState.gift_all_amount, MainAdmin())
+async def gift_all_amount(message: types.Message, state: FSMContext):
+    raw = (message.text or "").translate(DIGITS_FA).replace(",", "").replace("٬", "").strip()
+    if not raw.isdigit() or not (GIFT_ALL_MIN <= int(raw) <= GIFT_ALL_MAX):
+        await message.answer(
+            f"مبلغ نامعتبر است. یک عدد بین {GIFT_ALL_MIN:,} تا {GIFT_ALL_MAX:,} تومان بفرستید.",
+            reply_markup=_gfa_cancel_markup(),
+        )
+        return
+    await state.update_data(gfa_amount=int(raw))
+    await state.set_state(PaymentState.gift_all_text)
+    await message.answer(
+        "متن کوتاهی که کنار پیام هدیه نمایش داده شود را بفرستید (مثلاً «به مناسبت شب یلدا»)،\nیا «بدون متن» را بزنید.",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="⏭ بدون متن", callback_data="gfa_notext")],
+                [InlineKeyboardButton(text="❌ انصراف", callback_data="admin_broadcast_start")],
+            ]
+        ),
+    )
+
+
+async def _gfa_preview(target, state: FSMContext):
+    data = await state.get_data()
+    seg, amount, note = data.get("gfa_seg"), int(data.get("gfa_amount") or 0), data.get("gfa_note") or ""
+    with SessionLocal() as s:
+        count = len(segment_user_ids(s, seg, promo=False))
+    text_ = (
+        "🎁 <b>پیش‌نمایش هدیه شارژ همگانی</b>\n\n"
+        f"👥 گروه: {esc(bc_segments().get(seg, seg))}\n"
+        f"🔢 تعداد: {count} نفر\n"
+        f"💰 مبلغ هر نفر: {amount:,} تومان\n"
+        f"🧮 جمع کل: <b>{count * amount:,} تومان</b>\n"
+        f"📝 متن: {esc(note) if note else '—'}\n\n"
+        "⚠️ بعد از تأیید، موجودی همه شارژ می‌شود و قابل برگشت خودکار نیست. مطمئنید؟"
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="✅ تأیید و شارژ همه", callback_data="gfa_go")],
+            [InlineKeyboardButton(text="❌ انصراف", callback_data="admin_broadcast_start")],
+        ]
+    )
+    if isinstance(target, types.CallbackQuery):
+        await edit_or_send(target, text_, kb)
+    else:
+        await target.answer(text_, reply_markup=kb)
+
+
+@dp.message(PaymentState.gift_all_text, MainAdmin())
+async def gift_all_text(message: types.Message, state: FSMContext):
+    note = (message.text or "").strip()[:200]
+    await state.update_data(gfa_note=note)
+    await _gfa_preview(message, state)
+
+
+@dp.callback_query(F.data == "gfa_notext", MainAdmin())
+async def gift_all_notext(call: types.CallbackQuery, state: FSMContext):
+    await call.answer()
+    await state.update_data(gfa_note="")
+    await _gfa_preview(call, state)
+
+
+async def _gfa_execute(bot, chat_id, admin_id, state):
+    data = await state.get_data()
+    seg, amount, note = data.get("gfa_seg"), int(data.get("gfa_amount") or 0), data.get("gfa_note") or ""
+    if not seg or amount < GIFT_ALL_MIN:
+        await state.clear()
+        await bot.send_message(chat_id, "اطلاعات هدیه کامل نیست؛ از اول شروع کنید.")
+        return
+    if _gift_all_running["v"]:
+        await bot.send_message(chat_id, "یک هدیه همگانی در حال اجراست؛ صبر کنید.")
+        return
+    _gift_all_running["v"] = True
+    await state.clear()
+    await bot.send_message(chat_id, "⏳ شارژ و ارسال هدیه شروع شد. بعد از پایان گزارش می‌فرستم.")
+    spawn(_run_gift_all(bot, chat_id, admin_id, seg, amount, note))
+
+
+@dp.callback_query(F.data == "gfa_go", MainAdmin())
+async def gift_all_go(call: types.CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    seg, amount = data.get("gfa_seg"), int(data.get("gfa_amount") or 0)
+    if not seg or amount < GIFT_ALL_MIN:
+        await call.answer("اطلاعات هدیه کامل نیست؛ از اول شروع کنید.", show_alert=True)
+        return
+    if _gift_all_running["v"]:
+        await call.answer("یک هدیه همگانی در حال اجراست؛ صبر کنید.", show_alert=True)
+        return
+    await call.answer()
+    limit = get_int("gift_twostep_min")
+    if limit > 0:
+        with SessionLocal() as s_:
+            total = len(segment_user_ids(s_, seg, promo=False)) * amount
+        if total >= limit and await two_step_gate(call, state, "gfa_go"):
+            return  # بعد از تأیید، از _two_step_dispatch اجرا می‌شود
+    await _gfa_execute(call.bot, call.message.chat.id, call.from_user.id, state)
+
+
+# ---------------------------------------------------------------------------
+# لیست کمپین‌های هدیه و برگشت (فقط ادمین اصلی)
+# ---------------------------------------------------------------------------
+GIFT_REV_REASON = "admin_gift_all_reverse"
+
+
+def _gift_campaign_stats(s, cid):
+    n, total, when = s.query(func.count(WalletTx.id), func.coalesce(func.sum(WalletTx.delta), 0), func.min(WalletTx.created_iso)).filter(
+        WalletTx.reason == GIFT_ALL_REASON, WalletTx.ref == cid).one()
+    rn, rtotal = s.query(func.count(WalletTx.id), func.coalesce(func.sum(WalletTx.delta), 0)).filter(
+        WalletTx.reason == GIFT_REV_REASON, WalletTx.ref == cid).one()
+    return int(n), int(total), when, int(rn), -int(rtotal)
+
+
+def _gift_rollback(cid, admin_id):
+    """هدیهٔ یک کمپین را برمی‌گرداند. حداکثر همان مقدار هدیه و فقط تا موجودی فعلی کاربر کم می‌شود (منفی نمی‌شود).
+    کسی که قبلاً برگشت خورده، رد می‌شود؛ پس اجرای دوباره امن است."""
+    with SessionLocal() as s:
+        gifts = s.query(WalletTx.user_id, WalletTx.delta).filter(WalletTx.reason == GIFT_ALL_REASON, WalletTx.ref == cid).all()
+        done = {r[0] for r in s.query(WalletTx.user_id).filter(WalletTx.reason == GIFT_REV_REASON, WalletTx.ref == cid).all()}
+    ok = taken = short = 0
+    for uid, delta in gifts:
+        if uid in done or delta <= 0:
+            continue
+        try:
+            with SessionLocal() as s:
+                u = get_or_create_user(s, uid, lock=True)
+                before = u.balance or 0
+                take = min(delta, before)
+                short += delta - take
+                if take <= 0:
+                    continue
+                u.balance = before - take
+                wlog(s, uid, before, u.balance, GIFT_REV_REASON, cid, admin_id)
+                s.commit()
+                ok += 1
+                taken += take
+        except Exception as e:  # noqa: BLE001
+            logging.warning("gift rollback failed for %s: %s", uid, e)
+    return ok, taken, short
+
+
+@dp.callback_query(F.data == "gfal", MainAdmin())
+async def gift_campaign_list(call: types.CallbackQuery):
+    await call.answer()
+    with SessionLocal() as s:
+        refs = [r[0] for r in s.query(WalletTx.ref).filter(WalletTx.reason == GIFT_ALL_REASON).group_by(WalletTx.ref)
+                .order_by(func.min(WalletTx.created_iso).desc()).limit(15).all()]
+        data = [(cid, *_gift_campaign_stats(s, cid)) for cid in refs]
+    b = InlineKeyboardButton
+    out = ["📋 <b>کمپین‌های هدیه شارژ همگانی</b> (۱۵ مورد اخیر)\n"]
+    kb = []
+    for cid, n, total, when, rn, rtotal in data:
+        mark = "↩️" if rn else "🎁"
+        label = f"{mark} {jalali_join_text(None, when, short=True)} · {n} نفر · {total:,}"
+        kb.append([b(text=label, callback_data=f"gfac_{cid}")])
+    if not data:
+        out.append("هنوز هدیه همگانی‌ای ثبت نشده است.")
+    else:
+        out.append("روی هر کمپین بزنید تا جزئیات و برگشت آن باز شود.\n🎁 فعال | ↩️ (کامل یا بخشی) برگشت خورده")
+    kb.append([b(text="📈 آمار تبدیل هدیه‌ها", callback_data="gfst"), b(text="📊 هزینهٔ هدیه‌ها", callback_data="gfcost")])
+    kb.append([b(text="⬅️ بازگشت", callback_data="gfa_start")])
+    await edit_or_send(call, "\n".join(out), InlineKeyboardMarkup(inline_keyboard=kb))
+
+
+@dp.callback_query(F.data.startswith("gfac_"), MainAdmin())
+async def gift_campaign_detail(call: types.CallbackQuery):
+    await call.answer()
+    cid = call.data.split("_", 1)[1]
+    with SessionLocal() as s:
+        n, total, when, rn, rtotal = _gift_campaign_stats(s, cid)
+    b = InlineKeyboardButton
+    if not n:
+        await edit_or_send(call, "کمپین پیدا نشد.", InlineKeyboardMarkup(inline_keyboard=[[b(text="⬅️ بازگشت", callback_data="gfal")]]))
+        return
+    out = (
+        f"🎁 <b>کمپین هدیه</b> <code>{esc(cid)}</code>\n\n"
+        f"📅 زمان: {jalali_join_text(None, when, short=True)}\n"
+        f"👥 شارژ‌شده: {n} نفر\n"
+        f"💰 جمع هدیه: {total:,} تومان\n"
+        f"↩️ برگشت‌خورده: {rn} نفر — {rtotal:,} تومان"
+    )
+    kb = []
+    if rn < n:
+        kb.append([b(text="↩️ برگشت هدیه این کمپین", callback_data=f"gfar_{cid}")])
+    kb.append([b(text="⬅️ بازگشت", callback_data="gfal")])
+    await edit_or_send(call, out, InlineKeyboardMarkup(inline_keyboard=kb))
+
+
+@dp.callback_query(F.data.startswith("gfar_"), MainAdmin())
+async def gift_rollback_ask(call: types.CallbackQuery):
+    await call.answer()
+    cid = call.data.split("_", 1)[1]
+    with SessionLocal() as s:
+        n, total, when, rn, rtotal = _gift_campaign_stats(s, cid)
+    b = InlineKeyboardButton
+    out = (
+        f"⚠️ <b>برگشت هدیه کمپین</b> <code>{esc(cid)}</code>\n\n"
+        f"از موجودی {n - rn} نفر، حداکثر همان مبلغ هدیه کم می‌شود.\n"
+        "اگر کسی هدیه را خرج کرده باشد، فقط تا مقدار موجودی فعلی‌اش کم می‌شود (موجودی منفی نمی‌شود).\n"
+        "کاربران پیام جدا دریافت نمی‌کنند و در تاریخچهٔ کیف پولشان «برگشت هدیه» ثبت می‌شود.\n\nمطمئنید؟"
+    )
+    kb = [[b(text="✅ بله، برگردان", callback_data=f"gfarg_{cid}")], [b(text="❌ انصراف", callback_data=f"gfac_{cid}")]]
+    await edit_or_send(call, out, InlineKeyboardMarkup(inline_keyboard=kb))
+
+
+@dp.callback_query(F.data.startswith("gfarg_"), MainAdmin())
+async def gift_rollback_go(call: types.CallbackQuery):
+    cid = call.data.split("_", 1)[1]
+    if _gift_all_running["v"]:
+        await call.answer("یک عملیات هدیه در حال اجراست؛ صبر کنید.", show_alert=True)
+        return
+    _gift_all_running["v"] = True
+    await call.answer("شروع شد ✅")
+    await edit_or_send(call, "⏳ در حال برگشت هدیه...", None)
+    try:
+        ok, taken, short = await asyncio.to_thread(_gift_rollback, cid, call.from_user.id)
+        log_action(call.from_user.id, f"برگشت هدیه شارژ همگانی [{cid}]: {ok} نفر، {taken:,} تومان کسر شد")
+        b = InlineKeyboardButton
+        await call.message.answer(
+            f"✅ <b>برگشت هدیه انجام شد</b> <code>{esc(cid)}</code>\n\n"
+            f"👥 برگشت‌خورده: {ok} نفر\n💰 مبلغ کسرشده: {taken:,} تومان\n"
+            f"⚠️ خرج‌شده/قابل‌کسر نبود: {short:,} تومان",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[b(text="⬅️ کمپین‌ها", callback_data="gfal")]]),
+        )
+    except Exception as e:  # noqa: BLE001
+        logging.error("gift rollback failed: %s", e)
+        await call.message.answer(f"⚠️ برگشت هدیه با خطا مواجه شد: {esc(str(e))[:200]}")
+    finally:
+        _gift_all_running["v"] = False
+
+
+# ---------------------------------------------------------------------------
+# آمار تبدیل هدیه‌ها، یادآوری هدیهٔ خرج‌نشده، منابع ورود به کانال
+# ---------------------------------------------------------------------------
+_GIFT_REASONS = ("start_gift", GIFT_ALL_REASON)
+_SPEND_REASONS = ("wallet_purchase", "wallet_addon")
+
+
+def _chunks(seq, n=500):
+    seq = list(seq)
+    for i in range(0, len(seq), n):
+        yield seq[i : i + n]
+
+
+def _gift_conv_stats(reason):
+    """(تعداد دریافت‌کننده، جمع هدیه، چند نفر سرویس دارند، چند نفر بعدش شارژ واقعی کردند، چند نفر هنوز خرج نکردند)"""
+    with SessionLocal() as s:
+        rows = s.query(WalletTx.user_id, func.sum(WalletTx.delta)).filter(WalletTx.reason == reason, WalletTx.delta > 0).group_by(WalletTx.user_id).all()
+        ids = [r[0] for r in rows]
+        total = sum(int(r[1] or 0) for r in rows)
+        bought, charged, spent = set(), set(), set()
+        for ch in _chunks(ids):
+            bought |= {r[0] for r in s.query(UserConfig.user_id).filter(UserConfig.user_id.in_(ch)).distinct().all()}
+            charged |= {r[0] for r in s.query(WalletTx.user_id).filter(WalletTx.user_id.in_(ch), WalletTx.reason == "charge_confirmed").distinct().all()}
+            spent |= {r[0] for r in s.query(WalletTx.user_id).filter(WalletTx.user_id.in_(ch), WalletTx.reason.in_(_SPEND_REASONS)).distinct().all()}
+    idle = len(set(ids) - bought - spent)
+    return len(ids), total, len(bought), len(charged), idle
+
+
+def _pct(a, n):
+    return f"{(100 * a / n):.0f}٪" if n else "—"
+
+
+@dp.callback_query(F.data == "gfst", MainAdmin())
+async def gift_stats(call: types.CallbackQuery):
+    await call.answer()
+    out = ["📈 <b>آمار تبدیل هدیه‌ها</b>\n"]
+    for reason, title in (("start_gift", "🎁 هدیهٔ ثبت‌نام"), (GIFT_ALL_REASON, "🎉 هدیه‌های همگانی")):
+        n, total, bought, charged, idle = await asyncio.to_thread(_gift_conv_stats, reason)
+        if not n:
+            out.append(f"{title}: هنوز دریافت‌کننده‌ای نیست.\n")
+            continue
+        out.append(
+            f"{title}\n"
+            f"👥 دریافت‌کننده: {n} نفر | 💰 جمع: {total:,} تومان\n"
+            f"🛒 بعدش سرویس دارند: {bought} نفر ({_pct(bought, n)})\n"
+            f"💳 بعدش شارژ واقعی کرده‌اند: {charged} نفر ({_pct(charged, n)})\n"
+            f"😴 هنوز خرج نکرده‌اند: {idle} نفر ({_pct(idle, n)})\n"
+        )
+    out.append("اگر درصد خرید پایین است، مبلغ را کم یا شرط عضویت کانال را روشن کنید؛ اگر بالاست، می‌توانید مبلغ را بیشتر کنید.")
+    b = InlineKeyboardButton
+    await edit_or_send(call, "\n".join(out), InlineKeyboardMarkup(inline_keyboard=[[b(text="⬅️ بازگشت", callback_data="gfal")]]))
+
+
+async def _gift_remind(bot):
+    """۲۴ ساعت بعد از هدیه (ثبت‌نام یا همگانی)، اگر کاربر هنوز خرج نکرده، یک‌بار یادآوری می‌کند."""
+    if not get_bool("gift_remind_on"):
+        return
+    now = now_iran().replace(tzinfo=None)
+    newest = (now - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M")
+    oldest = (now - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M")
+    todo = []
+    with SessionLocal() as s:
+        rows = (
+            s.query(WalletTx.user_id, WalletTx.reason, WalletTx.ref)
+            .filter(WalletTx.reason.in_(_GIFT_REASONS), WalletTx.delta > 0, WalletTx.created_iso <= newest, WalletTx.created_iso >= oldest)
+            .order_by(WalletTx.id.desc()).limit(500).all()
+        )
+        seen = set()
+        for uid, reason, ref in rows:
+            key = f"{reason}:{ref}"
+            if uid in seen or glog_has(s, uid, "gift_remind", key):
+                continue
+            seen.add(uid)
+            u = s.get(User, uid)
+            if u is None or u.is_banned or u.blocked or (u.balance or 0) <= 0:
+                continue
+            if s.query(UserConfig.id).filter(UserConfig.user_id == uid).first():
+                continue
+            if s.query(WalletTx.id).filter(WalletTx.user_id == uid, WalletTx.reason.in_(_SPEND_REASONS)).first():
+                continue
+            glog_add(s, uid, "gift_remind", key)
+            todo.append((uid, u.balance or 0))
+        s.commit()
+    b = InlineKeyboardButton
+    markup = InlineKeyboardMarkup(inline_keyboard=[[b(text="🛒 خرید سرویس", callback_data="main_buy")]])
+    for uid, bal in todo[:200]:
+        await gsend(bot, uid, f"🎁 <b>هدیه‌ات هنوز منتظر توئه!</b>\n💳 موجودی کیف پولت: {bal:,} تومان\nهمین حالا می‌تونی با آن یک سرویس بگیری 👇", markup)
+        await asyncio.sleep(0.05)
+
+
+@dp.callback_query(F.data == "ajsrc", Perm("users"))
+async def admin_join_sources(call: types.CallbackQuery):
+    await call.answer()
+    week = (now_iran() - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M")
+    with SessionLocal() as s:
+        rows = s.query(ChannelJoin.user_id, ChannelJoin.invite_name, ChannelJoin.invite_link, ChannelJoin.joined_iso).limit(20000).all()
+        ids = [r[0] for r in rows]
+        started, bought = set(), set()
+        for ch in _chunks(ids):
+            started |= {r[0] for r in s.query(User.user_id).filter(User.user_id.in_(ch)).all()}
+            bought |= {r[0] for r in s.query(UserConfig.user_id).filter(UserConfig.user_id.in_(ch)).distinct().all()}
+    groups = {}
+    for uid, name, link, iso in rows:
+        if link is None and name is None:
+            key = "🔎 مستقیم (جستجو/لینک عمومی/قدیمی)"
+        elif name:
+            key = f"🔗 {name}"
+        else:
+            key = f"🔗 لینک بی‌نام …{(link or '')[-6:]}"
+        g = groups.setdefault(key, [0, 0, 0, 0])
+        g[0] += 1
+        g[1] += 1 if (iso or "") >= week else 0
+        g[2] += 1 if uid in started else 0
+        g[3] += 1 if uid in bought else 0
+    out = ["🔗 <b>منابع ورود به کانال</b>\n"]
+    for key, (n, w, st, bu) in sorted(groups.items(), key=lambda kv: -kv[1][0])[:15]:
+        out.append(f"{esc(key)}\n   👥 {n} نفر (۷ روز: {w}) | 🤖 استارت: {st} | 🛒 خرید: {bu} ({_pct(bu, n)})")
+    if not groups:
+        out.append("هنوز ورودی ثبت نشده است.")
+    out.append("\nℹ️ برای هر تبلیغ/اینفلوئنسر در تلگرام یک «لینک دعوت با نام» بسازید (کانال ← مدیریت ← لینک‌های دعوت) تا اینجا جدا نشان داده شود.")
+    b = InlineKeyboardButton
+    await edit_or_send(call, "\n".join(out), InlineKeyboardMarkup(inline_keyboard=[[b(text="🔙 تازه‌واردها", callback_data="ajoin_0")]]))
+
+
+def _daily_extra_lines():
+    try:
+        today = now_iran().strftime("%Y-%m-%d")
+        with SessionLocal() as s:
+            joins = s.query(ChannelJoin).filter(ChannelJoin.joined_iso >= today).count()
+            gn, gt = s.query(func.count(WalletTx.id), func.coalesce(func.sum(WalletTx.delta), 0)).filter(
+                WalletTx.reason == "start_gift", WalletTx.created_iso >= today).one()
+        return f"📢 ورود به کانال امروز: {joins}\n🎁 هدیهٔ ثبت‌نام امروز: {gn} نفر | {int(gt):,} تومان\n"
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+# ---------------------------------------------------------------------------
+# انقضای اعتبار هدیه/کش‌بک + گزارش هزینهٔ هدیه‌ها
+# ---------------------------------------------------------------------------
+_gift_exp_last = {"t": 0.0}
+
+
+def _lot_stats(uid=None):
+    """(جمع اعتبار رایگان فعال، نزدیک‌ترین تاریخ انقضا) برای یک کاربر یا همه."""
+    with SessionLocal() as s:
+        q = s.query(func.coalesce(func.sum(CreditLot.remaining), 0), func.min(CreditLot.expires_iso)).filter(CreditLot.remaining > 0)
+        if uid is not None:
+            q = q.filter(CreditLot.user_id == uid)
+        tot, first = q.one()
+    return int(tot or 0), first
+
+
+async def _gift_expiry_run(bot):
+    if get_int("gift_expire_days") <= 0:
+        return
+    fmt = "%Y-%m-%dT%H:%M"
+    now = now_iran().replace(tzinfo=None)
+    now_s = now.strftime(fmt)
+    stale = (now - timedelta(days=3)).strftime(fmt)  # بسته‌ای که بیش از ۳ روز از سررسیدش گذشته (ربات خاموش بوده/تنظیم خاموش بوده) بدون کسر بخشیده می‌شود
+    # ۱) انقضا
+    with SessionLocal() as s:
+        uids = [r[0] for r in s.query(CreditLot.user_id).filter(CreditLot.remaining > 0, CreditLot.expires_iso <= now_s).distinct().limit(300).all()]
+    expired = []
+    for uid in uids:
+        with SessionLocal() as s:
+            u = get_or_create_user(s, uid, lock=True)
+            lots = s.query(CreditLot).filter(CreditLot.user_id == uid, CreditLot.remaining > 0, CreditLot.expires_iso <= now_s).all()
+            total = 0
+            for lot in lots:
+                if (lot.expires_iso or "") >= stale:
+                    total += lot.remaining
+                lot.remaining = 0
+            total = min(total, u.balance or 0)
+            if total > 0:
+                b0 = u.balance or 0
+                u.balance = b0 - total
+                wlog(s, uid, b0, u.balance, "gift_expired", "lots")
+            s.commit()
+        if total > 0:
+            expired.append((uid, total))
+    for uid, total in expired:
+        await gsend(bot, uid, f"⌛️ <b>{total:,} تومان</b> از اعتبار هدیه‌ات که خرج نشده بود منقضی شد.\nدفعهٔ بعد زودتر خرجش کن 😉")
+        await asyncio.sleep(0.05)
+    # ۲) هشدار ۳ روز قبل (فقط ساعت ۱۰ تا ۲۱، یک پیام برای هر کاربر)
+    if not (10 <= now.hour < 21):
+        return
+    warn_cut = (now + timedelta(days=3)).strftime(fmt)
+    with SessionLocal() as s:
+        rows = (
+            s.query(CreditLot.user_id, func.sum(CreditLot.remaining), func.min(CreditLot.expires_iso))
+            .filter(CreditLot.remaining > 0, CreditLot.warned.is_(False), CreditLot.expires_iso > now_s, CreditLot.expires_iso <= warn_cut)
+            .group_by(CreditLot.user_id).limit(300).all()
+        )
+    b = InlineKeyboardButton
+    buy = InlineKeyboardMarkup(inline_keyboard=[[b(text="🛒 خرید سرویس", callback_data="main_buy")]])
+    for uid, rem, exp in rows:
+        with SessionLocal() as s:
+            u = s.get(User, uid)
+            bal = (u.balance or 0) if u else 0
+            s.query(CreditLot).filter(CreditLot.user_id == uid, CreditLot.remaining > 0, CreditLot.warned.is_(False),
+                                      CreditLot.expires_iso > now_s, CreditLot.expires_iso <= warn_cut).update({"warned": True})
+            s.commit()
+        rem = min(int(rem or 0), bal)
+        if rem > 0:
+            await gsend(bot, uid, f"⏳ <b>{rem:,} تومان</b> از اعتبار هدیه‌ات تا <b>{_wallet_iso_to_jalali(exp)[:10]}</b> منقضی می‌شود.\nهمین حالا خرجش کن 👇", buy)
+            await asyncio.sleep(0.05)
+
+
+async def job_gift_expiry_tick(bot):
+    """هر ~۲۰ دقیقه از scheduler: انقضای بسته‌های اعتبار + هشدار."""
+    if time.time() - _gift_exp_last["t"] < 1200:
+        return
+    _gift_exp_last["t"] = time.time()
+    try:
+        await _gift_expiry_run(bot)
+    except Exception as e:  # noqa: BLE001
+        logging.warning("gift expiry tick error: %s", e)
+
+
+@dp.callback_query(F.data == "gfcost", MainAdmin())
+async def gift_cost_report(call: types.CallbackQuery):
+    await call.answer()
+    since = (now_iran().replace(tzinfo=None) - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M")
+    with SessionLocal() as s:
+        rows = s.query(WalletTx.reason, func.sum(WalletTx.delta), func.count(WalletTx.id)).filter(
+            WalletTx.created_iso >= since, WalletTx.reason.in_(FREE_CREDIT_REASONS), WalletTx.delta > 0).group_by(WalletTx.reason).all()
+        expired = -int(s.query(func.coalesce(func.sum(WalletTx.delta), 0)).filter(WalletTx.created_iso >= since, WalletTx.reason == "gift_expired").scalar() or 0)
+        reversed_ = -int(s.query(func.coalesce(func.sum(WalletTx.delta), 0)).filter(WalletTx.created_iso >= since, WalletTx.reason == GIFT_REV_REASON).scalar() or 0)
+        sales = int(s.query(func.coalesce(func.sum(Request.price), 0)).filter(
+            Request.created_iso >= since, Request.status == "answered", Request.req_type != "trial").scalar() or 0)
+    total = sum(int(r[1] or 0) for r in rows)
+    net = total - expired - reversed_
+    out = ["📊 <b>هزینهٔ هدیه‌ها و اعتبار رایگان (۳۰ روز اخیر)</b>\n"]
+    for reason, amt, n in sorted(rows, key=lambda r: -int(r[1] or 0)):
+        out.append(f"• {esc(WL_REASONS.get(reason, reason))}: {int(amt or 0):,} تومان ({n} بار)")
+    if not rows:
+        out.append("اعتبار رایگانی داده نشده است.")
+    out.append(f"\n💰 جمع اعتبار رایگان: <b>{total:,}</b> تومان")
+    if expired or reversed_:
+        out.append(f"↩️ منقضی‌شده: {expired:,} | برگشت‌خورده: {reversed_:,}\n🧮 خالص هزینه: <b>{net:,}</b> تومان")
+    act, first = _lot_stats()
+    if get_int("gift_expire_days") > 0 or act:
+        out.append(f"🎁 اعتبار رایگان فعال (دارای انقضا): {act:,} تومان" + (f" | نزدیک‌ترین انقضا: {_wallet_iso_to_jalali(first)[:10]}" if first else ""))
+    out.append(f"🛒 فروش تأییدشده: {sales:,} تومان")
+    if sales > 0:
+        out.append(f"📉 نسبت هزینه به فروش: <b>{(100 * net / sales):.1f}٪</b>")
+    out.append("\nℹ️ اعتبار رایگان تا وقتی خرج نشود هزینهٔ واقعی نیست؛ این عدد سقف هزینه است.")
+    b = InlineKeyboardButton
+    await edit_or_send(call, "\n".join(out), InlineKeyboardMarkup(inline_keyboard=[[b(text="⬅️ بازگشت", callback_data="gfal")]]))
 
 
 @dp.callback_query(F.data == "bc_photo", Perm("broadcast"))
@@ -5615,8 +9003,8 @@ SETTING_GROUPS = [
     ("cust", "🎁 مشتریان و بازاریابی", ["ref", "club", "grow_a", "grow_b", "chpost", "ap", "join"]),
     ("deliv", "📦 تحویل و سرویس", ["deliv", "trial", "usage", "guide", "guide2"]),
     ("msg", "💬 پیام‌ها و پشتیبانی", ["start", "texts", "support", "supp2", "trust"]),
-    ("mon", "📡 پایش و اعلان", ["mon", "auto", "backup", "maint"]),
-    ("sec", "🔐 امنیت و مالی", ["sec", "fin"]),
+    ("mon", "📡 پایش و اعلان", ["mon", "auto", "railway", "backup", "maint"]),
+    ("sec", "🔐 امنیت و مالی", ["sec", "adminui", "fin"]),
 ]
 
 # گزینه‌های «تنظیم ریز» که فقط وقتی کلید اصلی‌شان روشن است در صفحه دیده می‌شوند (با دکمه‌ی «نمایش همه»)
@@ -5625,17 +9013,18 @@ SETTING_DEPENDS = {
     "loyalty_bronze_percent": "loyalty_on", "loyalty_silver_percent": "loyalty_on", "loyalty_gold_percent": "loyalty_on",
     "rating_low_max": "rating_on", "monitor_fails": "monitor_on", "referral_reward": "referral_on",
     "custom_price_per_gb": "custom_on", "custom_base_days": "custom_on", "custom_min_gb": "custom_on",
-    "custom_max_gb": "custom_on", "custom_min_days": "custom_on", "custom_max_days": "custom_on",
+    "custom_max_gb": "custom_on", "custom_min_days": "custom_on", "custom_max_days": "custom_on", "custom_max_qty": "custom_on",
     "payrand_min": "payrand_on", "payrand_max": "payrand_on", "payrand_down": "payrand_on",
     "club_earn_per": "club_on", "club_point_value": "club_on", "club_min_redeem": "club_on",
-    "bonus_tiers": "bonus_on", "trial_days": "trial_on", "admin_remind_minutes": "admin_remind_on",
+    "bonus_tiers": "bonus_on", "trial_days": "trial_on", "trial_need_channel": "trial_on", "admin_remind_minutes": "admin_remind_on",
     "bestseller_label": "bestseller_on", "bestseller_min": "bestseller_on", "log_keep_days": "cleanup_on",
-    "usage_warn_percent": "usage_alerts_on", "usage_group_min": "usage_group_on", "usage_group_pct": "usage_group_on",
+    "autodel_days": "autodel_on", "autodel_text": "autodel_on",
+    "usage_warn_percent": "usage_alerts_on", "idle_hours": "idle_on", "usage_group_min": "usage_group_on", "usage_group_pct": "usage_group_on",
 }
-SENSITIVE_ON = {"maintenance_on", "force_join_on"}  # روشن‌کردن این‌ها تایید می‌خواهد
+SENSITIVE_ON = {"maintenance_on", "force_join_on", "autodel_on"}  # روشن‌کردن این‌ها تایید می‌خواهد
 SENSITIVE_TEXT = {"card_number", "card_holder"}  # تغییر این‌ها تایید می‌خواهد
 RESET_PROTECTED = {
-    "card_number", "card_holder", "support_info", "force_join_channel", "backup_channel", "post_channel",
+    "card_number", "card_holder", "support_info", "force_join_channel", "backup_channel", "backup_channel2", "post_channel",
     "monitor_urls", "maint_allow",
 }
 SAMPLE_VALUES = {
@@ -5774,6 +9163,7 @@ def set_setting_logged(actor, key, new):
         return False
     set_setting(key, new)
     shist_add(actor, key, old, new)
+    _BK["dirty"] = True
     return True
 
 
@@ -5840,6 +9230,29 @@ def render_settings_page(page, show_all=False):
         out += "\nPIN مدیریتی: " + ("✅ تنظیم شده" if pin_is_set() else "— (بدون PIN، کد تصادفی استفاده می‌شود)") + "\n"
         keyboard.append([InlineKeyboardButton(text="🔐 تنظیم / تغییر / حذف PIN", callback_data="pin_set")])
         keyboard.append([InlineKeyboardButton(text="👮 ادمین‌ها و دسترسی‌ها", callback_data="sadmins")])
+    if page == "shop":
+        out += "\n🧩 <b>چیدمان دکمه‌ها در مراحل خرید</b>\n"
+        for _n, _t in SHOP_STEPS.items():
+            _sp = parse_layout(get_setting(f"upat_shop{_n}"))
+            out += f"• {_t}: {layout_text(_sp) if _sp else 'پیش‌فرض'}\n"
+        keyboard.append([InlineKeyboardButton(text="🧩 چیدمان دکمه‌های مراحل خرید", callback_data="ubshop")])
+    if page == "adminui":
+        _p = parse_layout(get_setting("apat_admin"))
+        out += (
+            "\nچیدمان دکمه‌های منوی اصلی پنل مدیریت (همان روش «دکمه‌های کاربر»).\n"
+            + (f"الگوی فعلی: <b>{layout_text(_p)}</b>\n{layout_preview(_p)}\n" if _p else "الگوی دلخواه فعال نیست (چیدمان پیش‌فرض).\n")
+            + "ردیف «پاسخ داده نشده / داده شده» بالای منو ثابت می‌ماند. این چیدمان فقط برای ادمین اصلی اعمال می‌شود.\n"
+        )
+        keyboard.append([InlineKeyboardButton(text="🧩 تغییر چیدمان", callback_data="apalay")])
+    if page == "railway":
+        _ok = lambda k: "✅ تنظیم شده" if os.getenv(k) else "❌ تنظیم نشده"
+        out += (
+            "\nRAILWAY_API_TOKEN: " + _ok("RAILWAY_API_TOKEN")
+            + "\nRAILWAY_PROJECT_ID: " + _ok("RAILWAY_PROJECT_ID")
+            + "\nRAILWAY_ENVIRONMENT_ID: " + _ok("RAILWAY_ENVIRONMENT_ID") + "\n"
+            + "ℹ️ گزارش روزانه ساعت ۰۹:۳۰ برای ادمین اصلی ارسال می‌شود.\n"
+        )
+        keyboard.append([InlineKeyboardButton(text="📊 گزارش همین الان", callback_data="railway_usage")])
     if page == "backup":
         keyboard.append([InlineKeyboardButton(text="📤 ارسال بکاپ به کانال (تست)", callback_data="backup_to_channel")])
     if page == "join":
@@ -5885,18 +9298,305 @@ async def admin_settings_menu(call: types.CallbackQuery, state: FSMContext):
     await call.answer()
     await state.clear()
     b = InlineKeyboardButton
-    keyboard = []
-    for gk, title in all_groups():
-        warn = any(setting_warnings(p) for p in group_pages(gk))
-        keyboard.append([b(text=title + (" ⚠️" if warn else ""), callback_data=f"sgrp_{gk}")])
-    keyboard.append([b(text="🔎 جستجو", callback_data="ssearch"), b(text="🎚 وضعیت یک‌نگاه", callback_data="sov_0")])
-    keyboard.append([b(text="🕘 تاریخچه تغییرها", callback_data="shist"), b(text="🩺 سلامت ربات", callback_data="shealth")])
-    keyboard.append([b(text="💾 خروجی / ورودی تنظیمات", callback_data="sbak")])
-    keyboard.append([b(text="👮 مدیریت ادمین‌ها", callback_data="sadmins")])
-    keyboard.append([b(text="🔙 بازگشت به پنل", callback_data="admin_home")])
-    await edit_or_send(
-        call, "⚙️ <b>تنظیمات ربات</b>\nیک گروه را انتخاب کنید (⚠️ = تنظیم ناقص یا نیازمند توجه):", InlineKeyboardMarkup(inline_keyboard=keyboard)
+
+    groups = dict(all_groups())
+    warn_count = sum(1 for gk in groups if any(setting_warnings(p) for p in group_pages(gk)))
+
+    kb = sc_build_rows()
+    kb.append([b(text="🧩 شخصی‌سازی دکمه‌های این صفحه", callback_data="scx")])
+    kb.append([b(text="🔙 بازگشت به پنل", callback_data="admin_home")])
+
+    status = "✅ همه‌چیز مرتب است" if not warn_count else f"⚠️ {warn_count} بخش نیازمند توجه است"
+    text = (
+        "⚙️ <b>مرکز تنظیمات ربات</b>\n"
+        f"وضعیت: {status}\n"
+        "━━━━━━━━━━━━━━\n"
+        "💼 <b>کسب‌وکار:</b> فروش، مشتریان، تحویل، پیام‌ها\n"
+        "🔐 <b>سیستم:</b> پایش، امنیت و مالی\n"
+        "🎨 <b>ظاهر و هوش:</b> دکمه‌ها، رنگ‌ها، هوش مصنوعی، بکاپ\n"
+        "🛠 <b>ابزارها:</b> عیب‌یابی، لاگ‌ها، هاست (Railway و مصرف آن داخل «Railway و GitHub»)\n"
+        "🗂 <b>مدیریت:</b> جستجو، تاریخچه، خروجی، ادمین‌ها\n"
+        "━━━━━━━━━━━━━━\n"
+        "⚠️ کنار هر بخش = تنظیم ناقص یا نیازمند توجه"
     )
+    await edit_or_send(call, text, InlineKeyboardMarkup(inline_keyboard=kb))
+
+
+# ---------------------------------------------------------------------------
+# دکمه‌های قابل تنظیم «مرکز تنظیمات ربات»: تغییر نام / مخفی‌کردن / ترتیب / چیدمان دلخواه
+# ---------------------------------------------------------------------------
+def sc_defs():
+    """دکمه‌های پیش‌فرض مرکز تنظیمات به ترتیب پیش‌فرض (دکمه‌های گروه فقط اگر گروهشان وجود داشته باشد)."""
+    groups = dict(all_groups())
+    defs = [dict(key="g" + gk, label=groups[gk], grp=gk) for gk in ("sales", "cust", "deliv", "msg", "mon", "sec") if gk in groups]
+    if "other" in groups:
+        defs.append(dict(key="gother", label=groups["other"], grp="other", wide=True))
+    defs += [
+        dict(key="ubh", label="🎛 دکمه‌های کاربر", cb="ubh"),
+        dict(key="bcol", label="🎨 رنگ دکمه‌ها", cb="bcol"),
+        dict(key="aip", label="🤖 هوش مصنوعی", cb="aip"),
+        dict(key="backup", label="🧰 بکاپ", cb="admin_backup"),
+        dict(key="diag", label="🩺 عیب‌یابی", cb="diag_home"),
+        dict(key="host", label="🛠 Railway و GitHub", cb="host_home"),
+        dict(key="logs", label="🧾 لاگ فعالیت‌ها", cb="admin_logs"),
+        dict(key="errlog", label="🪵 لاگ خطاها", cb="errlog_home"),
+        dict(key="rcp", label="📬 بازارسال رسیدها / عذرخواهی", cb="rcp_home", wide=True),
+        dict(key="search", label="🔎 جستجو", cb="ssearch"),
+        dict(key="sov", label="🎚 وضعیت یک‌نگاه", cb="sov_0"),
+        dict(key="hist", label="🕘 تاریخچه تغییرها", cb="shist"),
+        dict(key="health", label="🩺 سلامت ربات", cb="shealth"),
+        dict(key="sbak", label="💾 خروجی / ورودی", cb="sbak"),
+        dict(key="sadmins", label="👮 مدیریت ادمین‌ها", cb="sadmins"),
+    ]
+    return defs
+
+
+def sc_def(key):
+    return next((d for d in sc_defs() if d["key"] == key), None)
+
+
+def sc_label(d):
+    return get_setting(f"sc_label_{d['key']}").strip() or d["label"]
+
+
+def sc_hidden(key):
+    return get_setting(f"sc_hide_{key}") == "1"
+
+
+def sc_tokens():
+    default = [d["key"] for d in sc_defs()]
+    valid = set(default)
+    result = list(dict.fromkeys(t for t in get_setting("sc_order").split(",") if t in valid))
+    for i, t in enumerate(default):
+        if t in result:
+            continue
+        prev = next((p for p in reversed(default[:i]) if p in result), None)
+        result.insert(result.index(prev) + 1 if prev else 0, t)
+    return result
+
+
+def sc_move(token, up):
+    order = sc_tokens()
+    if token not in order:
+        return
+    i = order.index(token)
+    j = i - 1 if up else i + 1
+    if 0 <= j < len(order):
+        order[i], order[j] = order[j], order[i]
+    set_setting("sc_order", ",".join(order))
+
+
+def sc_build_rows():
+    """ردیف‌های دکمه‌ی مرکز تنظیمات با احتساب تغییر نام، مخفی‌سازی، ترتیب و چیدمان دلخواه."""
+    b = InlineKeyboardButton
+    defs = {d["key"]: d for d in sc_defs()}
+    entries = []
+    for tok in sc_tokens():
+        d = defs.get(tok)
+        if d is None or sc_hidden(tok):
+            continue
+        label = sc_label(d)
+        if d.get("grp"):
+            if any(setting_warnings(p) for p in group_pages(d["grp"])):
+                label += " ⚠️"
+            btn = b(text=label[:64], callback_data=f"sgrp_{d['grp']}")
+        else:
+            btn = b(text=label[:64], callback_data=d["cb"])
+        entries.append((bool(d.get("wide")), btn))
+    pat = parse_layout(get_setting("scpat"))
+    if pat:
+        return apply_layout([x for _, x in entries], pat)
+    rows, pending = [], []
+    for wide, btn in entries:
+        if wide:
+            if pending:
+                rows.append(pending)
+                pending = []
+            rows.append([btn])
+        else:
+            pending.append(btn)
+            if len(pending) == 2:
+                rows.append(pending)
+                pending = []
+    if pending:
+        rows.append(pending)
+    return rows
+
+
+def sc_home_view():
+    b = InlineKeyboardButton
+    defs = {d["key"]: d for d in sc_defs()}
+    out = (
+        "🧩 <b>شخصی‌سازی دکمه‌های مرکز تنظیمات</b>\n\n"
+        "روی هر دکمه بزنید تا نامش را عوض کنید یا مخفی/نمایان کنید. با ⬆️⬇️ ترتیب را عوض کنید.\n"
+        "👁 نمایش داده می‌شود | 🙈 مخفی\n\n"
+        "ℹ️ مخفی‌کردن فقط دکمه را از این صفحه برمی‌دارد؛ خود بخش حذف نمی‌شود و هر وقت بخواهید دوباره نمایان می‌شود."
+    )
+    rows = []
+    for tok in sc_tokens():
+        d = defs.get(tok)
+        if d is None:
+            continue
+        icon = "🙈" if sc_hidden(tok) else "👁"
+        rows.append([
+            b(text=f"{icon} {sc_label(d)}"[:50], callback_data=f"scx_i_{tok}"),
+            b(text="⬆️", callback_data=f"scx_u_{tok}"),
+            b(text="⬇️", callback_data=f"scx_d_{tok}"),
+        ])
+    cur = layout_text(parse_layout(get_setting("scpat")))
+    rows.append([b(text="🧩 چیدمان دلخواه" + (f": {cur}" if cur else ""), callback_data="sclay")])
+    rows.append([b(text="♻️ بازنشانی نام‌ها، ترتیب، نمایش و چیدمان", callback_data="scx_reset")])
+    rows.append([b(text="🔙 بازگشت به تنظیمات", callback_data="admin_settings")])
+    return out, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def sc_item_view(key):
+    d = sc_def(key)
+    if d is None:
+        return None
+    hidden = sc_hidden(key)
+    b = InlineKeyboardButton
+    out = (
+        f"🔘 <b>{esc(sc_label(d))}</b>\n\n"
+        f"نام پیش‌فرض: {esc(d['label'])}\n"
+        f"وضعیت: {'🙈 مخفی' if hidden else '👁 نمایش داده می‌شود'}"
+    )
+    if d.get("grp"):
+        out += "\nℹ️ اگر بخش تنظیم‌ناقص داشته باشد، خودکار ⚠️ کنار نام دکمه اضافه می‌شود."
+    rows = [
+        [b(text="✏️ تغییر نام", callback_data=f"scx_r_{key}")],
+        [b(text="👁 نمایش دادن" if hidden else "🙈 مخفی کردن", callback_data=f"scx_t_{key}")],
+        [b(text="↩️ برگرداندن نام پیش‌فرض", callback_data=f"scx_x_{key}")],
+        [b(text="🔙 بازگشت", callback_data="scx")],
+    ]
+    return out, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+SC_KEY_RE = r"[a-z]+"
+
+
+@dp.callback_query(F.data == "scx", MainAdmin())
+async def sc_home(call: types.CallbackQuery, state: FSMContext):
+    await call.answer()
+    await state.clear()
+    await edit_or_send(call, *sc_home_view())
+
+
+@dp.callback_query(F.data.regexp(rf"^scx_i_{SC_KEY_RE}$"), MainAdmin())
+async def sc_item(call: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    view = sc_item_view(call.data.split("_")[2])
+    if view is None:
+        await call.answer("یافت نشد.", show_alert=True)
+        return
+    await call.answer()
+    await edit_or_send(call, *view)
+
+
+@dp.callback_query(F.data.regexp(rf"^scx_t_{SC_KEY_RE}$"), MainAdmin())
+async def sc_toggle(call: types.CallbackQuery):
+    key = call.data.split("_")[2]
+    if sc_def(key) is None:
+        await call.answer("یافت نشد.", show_alert=True)
+        return
+    set_setting(f"sc_hide_{key}", "0" if sc_hidden(key) else "1")
+    log_action(call.from_user.id, f"نمایش/مخفی دکمه‌ی مرکز تنظیمات {key} ← {'مخفی' if sc_hidden(key) else 'نمایان'}")
+    await call.answer("ذخیره شد ✅")
+    await edit_or_send(call, *sc_item_view(key))
+
+
+@dp.callback_query(F.data.regexp(rf"^scx_x_{SC_KEY_RE}$"), MainAdmin())
+async def sc_label_reset(call: types.CallbackQuery):
+    key = call.data.split("_")[2]
+    if sc_def(key) is None:
+        await call.answer("یافت نشد.", show_alert=True)
+        return
+    set_setting(f"sc_label_{key}", "")
+    await call.answer("نام پیش‌فرض برگشت ✅")
+    await edit_or_send(call, *sc_item_view(key))
+
+
+@dp.callback_query(F.data.regexp(rf"^scx_r_{SC_KEY_RE}$"), MainAdmin())
+async def sc_rename_start(call: types.CallbackQuery, state: FSMContext):
+    key = call.data.split("_")[2]
+    if sc_def(key) is None:
+        await call.answer("یافت نشد.", show_alert=True)
+        return
+    await call.answer()
+    await state.set_state(PaymentState.sc_rename)
+    await state.update_data(sc_key=key)
+    await edit_or_send(
+        call,
+        "✏️ نام جدید دکمه را بفرستید (حداکثر ۳۰ کاراکتر، ایموجی مجاز است).",
+        InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="انصراف", callback_data=f"scx_i_{key}")]]),
+    )
+
+
+@dp.message(PaymentState.sc_rename, MainAdmin())
+async def sc_rename_save(message: types.Message, state: FSMContext):
+    data = await state.get_data()
+    key = data.get("sc_key")
+    raw = (message.text or "").strip()
+    if not key or sc_def(key) is None:
+        await state.clear()
+        await message.answer("درخواست منقضی شد.")
+        return
+    if not raw or len(raw) > 30:
+        await message.answer("یک نام معتبر (حداکثر ۳۰ کاراکتر) بفرستید.")
+        return
+    set_setting(f"sc_label_{key}", raw)
+    await state.clear()
+    log_action(message.from_user.id, f"تغییر نام دکمه‌ی مرکز تنظیمات {key}")
+    await message.answer("✅ ذخیره شد.")
+    await reply_to(message, *sc_item_view(key))
+
+
+@dp.callback_query(F.data.regexp(rf"^scx_(u|d)_{SC_KEY_RE}$"), MainAdmin())
+async def sc_move_handler(call: types.CallbackQuery):
+    _, direction, key = call.data.split("_")
+    sc_move(key, direction == "u")
+    await call.answer("ترتیب تغییر کرد.")
+    await edit_or_send(call, *sc_home_view())
+
+
+@dp.callback_query(F.data == "scx_reset", MainAdmin())
+async def sc_reset_all(call: types.CallbackQuery):
+    for d in sc_defs():
+        set_setting(f"sc_label_{d['key']}", "")
+        set_setting(f"sc_hide_{d['key']}", "")
+    set_setting("sc_order", "")
+    set_setting("scpat", "")
+    log_action(call.from_user.id, "بازنشانی دکمه‌های مرکز تنظیمات")
+    await call.answer("بازنشانی شد ✅", show_alert=True)
+    await edit_or_send(call, *sc_home_view())
+
+
+def _scl_view():
+    return layout_menu_view("scpat", "sclset_{code}", "sclcus", "scx", "مرکز تنظیمات")
+
+
+@dp.callback_query(F.data == "sclay", MainAdmin())
+async def sc_layout_menu(call: types.CallbackQuery, state: FSMContext):
+    await call.answer()
+    await state.clear()
+    await edit_or_send(call, *_scl_view())
+
+
+@dp.callback_query(F.data.regexp(r"^sclset_\d+$"), MainAdmin())
+async def sc_layout_set(call: types.CallbackQuery):
+    code = call.data.split("_")[1]
+    set_setting("scpat", "" if code == "0" else layout_text(parse_layout(" ".join(code))))
+    log_action(call.from_user.id, f"چیدمان دکمه‌های مرکز تنظیمات ← {code}")
+    await call.answer("چیدمان ذخیره شد ✅")
+    await edit_or_send(call, *_scl_view())
+
+
+@dp.callback_query(F.data == "sclcus", MainAdmin())
+async def sc_layout_custom(call: types.CallbackQuery, state: FSMContext):
+    await call.answer()
+    await state.set_state(PaymentState.layout_pattern)
+    await state.update_data(pat_key="scpat", pat_back="sclay")
+    await edit_or_send(call, LAYOUT_ASK, InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="انصراف", callback_data="sclay")]]))
 
 
 @dp.callback_query(F.data.regexp(r"^sgrp_[a-z]+$"), MainAdmin())
@@ -5990,7 +9690,7 @@ async def admin_setting_save(message: types.Message, state: FSMContext):
 
     t, value = meta["type"], None
     text_in = (message.text or "").strip()
-    if key in ("backup_channel", "force_join_channel", "post_channel"):
+    if key in ("backup_channel", "backup_channel2", "force_join_channel", "post_channel"):
         fchat = forwarded_channel_id(message)
         if fchat is not None:  # پیام فورواردشده از کانال (برای کانال خصوصی بدون @username)
             text_in = str(fchat)
@@ -6023,6 +9723,9 @@ async def admin_setting_save(message: types.Message, state: FSMContext):
                 await message.answer("آدرس معتبر http/https بفرستید. مثال: https://example.com")
                 return
             value = ",".join(urls)
+        if key == "sms_secret" and value and not re.fullmatch(r"[A-Za-z0-9]{16,64}", value):
+            await message.answer("رمز باید ۱۶ تا ۶۴ حرف یا عدد انگلیسی باشد (بدون فاصله و نماد). برای ساخت: یک رشتهٔ تصادفی بلند بفرستید.")
+            return
         if key in ("card_number", "card_holder") and not value:
             await message.answer("این مورد نمی‌تواند خالی باشد.")
             return
@@ -6038,7 +9741,7 @@ async def admin_setting_save(message: types.Message, state: FSMContext):
                 await message.answer("فرمت نامعتبر است. مثال: 500000:5,1000000:8 (حداکثر ۸ پله؛ درصد حداکثر ۱۰۰)")
                 return
             value = ",".join(f"{a}:{b}" for a, b in tiers)
-        if key in ("force_join_channel", "backup_channel") and value:
+        if key in ("force_join_channel", "backup_channel", "backup_channel2") and value:
             if re.search(r"t\.me/(\+|joinchat/)", value):
                 if key == "backup_channel":
                     set_setting("backup_channel_link", value.strip())  # لینک برای یادآوری ذخیره می‌شود
@@ -6990,8 +10693,8 @@ async def present_view(call: types.CallbackQuery, text_, photo, markup):
     if photo:
         try:
             await msg.delete()
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as _err:  # noqa: BLE001
+            logging.warning("silenced error in present_view (line 7537): %s", _err)
         try:
             if len(text_) <= 1000:
                 await call.bot.send_photo(chat_id=chat_id, photo=photo, caption=text_, reply_markup=markup)
@@ -7005,8 +10708,8 @@ async def present_view(call: types.CallbackQuery, text_, photo, markup):
     if had_photo:
         try:
             await msg.delete()
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as _err:  # noqa: BLE001
+            logging.warning("silenced error in present_view (line 7552): %s", _err)
         await call.bot.send_message(chat_id=chat_id, text=text_, reply_markup=markup)
         return
     await edit_or_send(call, text_, markup)
@@ -7082,7 +10785,7 @@ def cb_list_view(pid):
         out += "هنوز دکمه‌ای نیست.\n"
     can_add = len(items) < CB_MAX_PER_LEVEL and depth < CB_MAX_DEPTH
     if can_add:
-        keyboard.append([b(text="➕ افزودن دکمه", callback_data=f"acbadd_{pid}")])
+        keyboard.append([b(text="➕ دکمه جدید", callback_data=f"acbnew_{pid}")])
     elif len(items) >= CB_MAX_PER_LEVEL:
         out += f"\nℹ️ به سقف {CB_MAX_PER_LEVEL} دکمه در این مرحله رسیده‌اید."
     else:
@@ -7270,6 +10973,93 @@ def cb_cancel_markup(pid):
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="انصراف", callback_data=f"acbs_{pid}")]])
 
 
+# ----- ساخت دکمه‌ی جدید: مرحله ۱ = محل قرارگیری، مرحله ۲ = نوع، بعد نام و محتوا -----
+def cb_place_path(pid):
+    """مسیر خوانا از محل دکمه: «🏠 منوی اصلی › آموزش‌ها › اندروید»."""
+    if pid in PID_SCREEN:
+        return SCREENS[PID_SCREEN[pid]]["title"]
+    names, cur_id = [], pid
+    with SessionLocal() as s:
+        for _ in range(CB_MAX_DEPTH + 2):
+            node = s.get(CustomButton, cur_id) if cur_id > 0 else None
+            if node is None:
+                break
+            names.append(node.label or "؟")
+            cur_id = node.parent_id or 0
+    head = SCREENS[PID_SCREEN[cur_id]]["title"] if cur_id in PID_SCREEN else SCREENS["main"]["title"]
+    return " › ".join([head] + list(reversed(names)))
+
+
+@dp.callback_query(F.data.regexp(r"^acbnew(_-?\d+)?$"), MainAdmin())
+async def cb_new_where(call: types.CallbackQuery, state: FSMContext):
+    """مرحله ۱: دکمه‌ی جدید کجا قرار بگیرد؟"""
+    parts = call.data.split("_")
+    cur = int(parts[1]) if len(parts) == 2 else 0
+    await call.answer()
+    await state.clear()
+    b = InlineKeyboardButton
+    rows = []
+    for k, v in SCREENS.items():
+        mark = "📍 " if v["pid"] == cur else ""
+        rows.append([b(text=f"{mark}{v['title']}", callback_data=f"acbadd_{v['pid']}")])
+    if cur > 0:
+        rows.insert(0, [b(text=f"📍 همین‌جا: {cb_place_path(cur)}"[:60], callback_data=f"acbadd_{cur}")])
+    rows.append([b(text="📂 زیرمجموعه‌ی یک دکمه‌ی موجود", callback_data="acbtree_s")])
+    rows.append([b(text="🛒 زیرمجموعه‌ی خرید سرویس (نوع پنل جدید)", callback_data="acatadd")])
+    rows.append([b(text="انصراف", callback_data=f"acbs_{cur}")])
+    await edit_or_send(
+        call,
+        "➕ <b>دکمه جدید — مرحله ۱: محل قرارگیری</b>\n\n"
+        "دکمه کجا نمایش داده شود؟\n\n"
+        "🏠 <b>صفحه‌ی اصلی / منوهای ربات:</b> دکمه مستقیم در همان منو دیده می‌شود.\n"
+        "📂 <b>زیرمجموعه‌ی دکمه‌ی موجود:</b> دکمه بعد از زدن یکی از دکمه‌های پیام‌دارِ ساخته‌شده نمایش داده می‌شود.\n"
+        "🛒 <b>خرید سرویس:</b> یک نوع پنل جدید (مثل وایرگارد) می‌سازید و حجم‌ها/قیمت‌هایش را زیرش تعریف می‌کنید؛ "
+        "مراحل پرداخت و ارسال رسید خودکار همان خرید معمولی است.",
+        InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+
+
+@dp.callback_query(F.data.regexp(r"^acbtree_(s|\d+)$"), MainAdmin())
+async def cb_new_tree(call: types.CallbackQuery, state: FSMContext):
+    """انتخاب دکمه‌ی والد از بین دکمه‌های پیام‌دارِ موجود (قابل ورود به چند سطح)."""
+    arg = call.data.split("_")[1]
+    await call.answer()
+    await state.clear()
+    b = InlineKeyboardButton
+    rows = []
+    if arg == "s":
+        with SessionLocal() as s:
+            for v in SCREENS.values():
+                for c in cb_children(s, v["pid"]):
+                    if c.kind == "msg" and len(rows) < 40:
+                        rows.append([b(text=f"{v['title']} › {c.label}"[:60], callback_data=f"acbtree_{c.id}")])
+        out = "📂 <b>دکمه‌ی والد را انتخاب کنید</b>\n\nدکمه‌ی جدید زیرمجموعه‌ی دکمه‌ای که انتخاب می‌کنید قرار می‌گیرد.\n"
+        if not rows:
+            out += "\nهنوز هیچ دکمه‌ی پیام‌داری ساخته نشده. اول یک دکمه‌ی «پیام» در منوی اصلی بسازید."
+        rows.append([b(text="🔙 انتخاب محل", callback_data="acbnew_0")])
+        await edit_or_send(call, out, InlineKeyboardMarkup(inline_keyboard=rows))
+        return
+    nid = int(arg)
+    with SessionLocal() as s:
+        node = s.get(CustomButton, nid)
+        if node is None or node.kind != "msg":
+            await call.answer("این دکمه پیدا نشد یا پیام‌دار نیست.", show_alert=True)
+            return
+        depth = cb_depth(s, nid)
+        parent = node.parent_id or 0
+        kids = [(c.id, c.label or "") for c in cb_children(s, nid) if c.kind == "msg"]
+    out = f"📂 <b>{esc(cb_place_path(nid))}</b>\n\n"
+    if depth < CB_MAX_DEPTH:
+        rows.append([b(text="✅ ساخت دکمه داخل همین دکمه", callback_data=f"acbadd_{nid}")])
+        out += "می‌توانید همین‌جا دکمه بسازید، یا یکی از زیرمجموعه‌ها را باز کنید."
+    else:
+        out += f"ℹ️ به حداکثر عمق ({CB_MAX_DEPTH} مرحله) رسیده‌اید؛ داخل این دکمه نمی‌شود دکمه ساخت."
+    for kid, label in kids:
+        rows.append([b(text=f"📂 {label}"[:60], callback_data=f"acbtree_{kid}")])
+    rows.append([b(text="🔙 بالاتر", callback_data=f"acbtree_{parent}" if parent > 0 else "acbtree_s")])
+    await edit_or_send(call, out, InlineKeyboardMarkup(inline_keyboard=rows))
+
+
 @dp.callback_query(F.data.regexp(r"^acbadd_-?\d+$"), MainAdmin())
 async def cb_add_start(call: types.CallbackQuery, state: FSMContext):
     pid = int(call.data.split("_")[1])
@@ -7290,12 +11080,13 @@ async def cb_add_start(call: types.CallbackQuery, state: FSMContext):
             [b(text="💬 دکمه پیام (قابل ساخت مرحله بعد)", callback_data=f"acbk_msg_{pid}")],
             [b(text="🔗 دکمه لینک (باز کردن مستقیم)", callback_data=f"acbk_url_{pid}")],
             [b(text="🛒 دکمه خرید (رفتن به پرداخت یک پلن)", callback_data=f"acbk_buy_{pid}")],
+            [b(text="🔙 تغییر محل", callback_data=f"acbnew_{pid}")],
             [b(text="انصراف", callback_data=f"acbs_{pid}")],
         ]
     )
     await edit_or_send(
         call,
-        "➕ <b>دکمه جدید</b>\n\nنوع دکمه را انتخاب کنید:\n\n"
+        f"➕ <b>دکمه جدید — مرحله ۲: نوع دکمه</b>\n📍 محل: <b>{esc(cb_place_path(pid))}</b>\n\nنوع دکمه را انتخاب کنید:\n\n"
         "💬 <b>پیام:</b> با زدن دکمه، متن (و در صورت تمایل عکس) نمایش داده می‌شود و می‌توانید برایش دکمه‌های مرحله بعد بسازید.\n\n"
         "🔗 <b>لینک:</b> با زدن دکمه، لینک (کانال، سایت، آیدی...) باز می‌شود.\n\n"
         "🛒 <b>خرید:</b> با زدن دکمه، کاربر مستقیم وارد پرداخت پلنی که انتخاب می‌کنید می‌شود؛ بعد از رسید، تایید ادمین و تحویل کانفیگ مثل خرید معمولی است. "
@@ -7312,7 +11103,7 @@ async def cb_add_kind(call: types.CallbackQuery, state: FSMContext):
     await state.update_data(cb_pid=int(pid), cb_kind=kind)
     await edit_or_send(
         call,
-        "✏️ <b>مرحله ۱:</b> متن روی دکمه را بفرستید (حداکثر ۴۰ کاراکتر، ایموجی مجاز است).\n\n"
+        "✏️ <b>مرحله ۳:</b> متن روی دکمه را بفرستید (حداکثر ۴۰ کاراکتر، ایموجی مجاز است).\n\n"
         "مثال: <code>📚 آموزش‌ها</code>",
         cb_cancel_markup(int(pid)),
     )
@@ -7330,20 +11121,20 @@ async def cb_add_label(message: types.Message, state: FSMContext):
     if kind == "buy":
         out_, markup_ = cb_service_picker(f"acbsv_{{sid}}", cb_cancel_markup(pid), new_cb="acbpnew")
         await message.answer(
-            "🛒 <b>مرحله ۲:</b> یکی از پلن‌های موجود را انتخاب کنید، یا «محصول جدید» بزنید تا یک محصول مستقل (فقط برای همین دکمه) تعریف شود:\n" + out_,
+            "🛒 <b>مرحله ۴:</b> یکی از پلن‌های موجود را انتخاب کنید، یا «محصول جدید» بزنید تا یک محصول مستقل (فقط برای همین دکمه) تعریف شود:\n" + out_,
             reply_markup=markup_,
         )
         return
     if kind == "url":
         await state.set_state(PaymentState.cb_url)
         await message.answer(
-            "🔗 <b>مرحله ۲:</b> لینک را بفرستید.\n\nمثال: <code>https://t.me/channel</code> یا <code>@channel</code>",
+            "🔗 <b>مرحله ۴:</b> لینک را بفرستید.\n\nمثال: <code>https://t.me/channel</code> یا <code>@channel</code>",
             reply_markup=cb_cancel_markup(pid),
         )
     else:
         await state.set_state(PaymentState.cb_text)
         await message.answer(
-            "📝 <b>مرحله ۲:</b> متنی را بفرستید که با زدن این دکمه به کاربر نشان داده می‌شود.\n\n"
+            "📝 <b>مرحله ۴:</b> متنی را بفرستید که با زدن این دکمه به کاربر نشان داده می‌شود.\n\n"
             "💡 اگر می‌خواهید عکس هم داشته باشد، می‌توانید همین‌جا یک عکس همراه کپشن (متن) بفرستید.",
             reply_markup=cb_cancel_markup(pid),
         )
@@ -7642,7 +11433,7 @@ async def cb_add_text(message: types.Message, state: FSMContext):
             [b(text="انصراف", callback_data=f"acbs_{pid}")],
         ]
     )
-    await message.answer("🖼 <b>مرحله ۳ (اختیاری):</b> اگر می‌خواهید عکسی همراه این پیام باشد، همین‌جا بفرستید.", reply_markup=markup)
+    await message.answer("🖼 <b>مرحله ۵ (اختیاری):</b> اگر می‌خواهید عکسی همراه این پیام باشد، همین‌جا بفرستید.", reply_markup=markup)
 
 
 @dp.callback_query(PaymentState.cb_photo, F.data == "acbnophoto", MainAdmin())
@@ -7844,6 +11635,12 @@ def fill_text(key, **kw):
     return body
 
 
+def shop_head(key):
+    """متن بالای صفحه‌های خرید: خط اول پررنگ، بقیه عادی (قابل ویرایش از تنظیمات › متن‌ها)."""
+    lines = fill_text(key).split("\n", 1)
+    return f"<b>{lines[0]}</b>" + (("\n" + lines[1]) if len(lines) > 1 else "") + "\n"
+
+
 # --- مبلغ تصادفی پرداخت (کارت‌به‌کارت) ---
 _issued_amounts = {}
 
@@ -7878,6 +11675,11 @@ def pay_amount_for(base):
             amount = base + delta
         if amount not in taken:
             break
+    if amount in taken:  # بازهٔ تصادفی پر شده؛ اولین مبلغ آزاد بالاتر را بگیر
+        for k in range(1, 5000):
+            if base + hi + k not in taken:
+                amount = base + hi + k
+                break
     _issued_amounts[amount] = time.time()
     return amount
 
@@ -8027,6 +11829,9 @@ def join_channel_url():
     return channel_url()
 
 
+_joined_seen = set()  # کاربرانی که در این اجرا «عضو بوده» برایشان ثبت شده (برای کاهش نوشتن دیتابیس)
+
+
 async def is_channel_member(bot, user_id, use_cache=True):
     raw = get_setting("force_join_channel").strip()
     if not raw:
@@ -8045,6 +11850,11 @@ async def is_channel_member(bot, user_id, use_cache=True):
         return True  # اگر بررسی ممکن نبود، کاربر قفل نشود
     if ok:
         _join_cache[user_id] = now
+        if user_id not in _joined_seen:
+            _joined_seen.add(user_id)
+            _mark_joined(user_id)
+            if get_setting(f"sgpend_{user_id}") == "1":
+                spawn(_deliver_start_gift(bot, user_id))
     return ok
 
 
@@ -8096,15 +11906,53 @@ async def report_error(bot, where, exc):
 
 _IGNORED_ERRORS = ("message is not modified", "query is too old", "message to edit not found", "message can't be edited")
 
+# جواب‌دادن به کلیک دکمه (call.answer) فقط یک «تیک» برای ظاهر دکمه است؛ اگر به‌خاطر timeout شبکه یا کلیک قدیمی
+# خطا بدهد، نباید ادامهٔ هندلر (مثلاً اطلاع‌رسانی به ادمین بعد از ثبت درخواست) را بکشد.
+_orig_cb_answer = types.CallbackQuery.answer
+
+
+def _safe_cb_answer(self, *args, **kwargs):
+    method = _orig_cb_answer(self, *args, **kwargs)
+
+    async def _run():
+        try:
+            return await method
+        except TelegramNetworkError as e:
+            logging.warning("callback answer skipped (network): %s", str(e)[:100])
+            return False
+        except TelegramBadRequest as e:
+            if "query is too old" in str(e).lower() or "query id is invalid" in str(e).lower():
+                logging.info("callback answer skipped (stale click)")
+                return False
+            raise
+
+    return _run()
+
+
+types.CallbackQuery.answer = _safe_cb_answer
+
+
+_ERR_NOTIFIED: dict = {}
+
 
 @dp.errors()
 async def global_error_handler(event, bot: Bot):
     exc = getattr(event, "exception", None)
+    if exc is not None and any(m in str(exc).lower() for m in _IGNORED_ERRORS):
+        logging.info("Ignored harmless Telegram error: %s", str(exc)[:120])  # کلیک روی دکمهٔ قدیمی و مشابه؛ بدون traceback
+        return True
     logging.error("Unhandled error: %r", exc, exc_info=exc)
     if exc is None or isinstance(exc, (TelegramForbiddenError, TelegramRetryAfter)):
         return True
-    if any(m in str(exc).lower() for m in _IGNORED_ERRORS):
-        return True
+    try:
+        upd = getattr(event, "update", None)
+        tgt = (getattr(upd, "message", None) or getattr(getattr(upd, "callback_query", None), "message", None))
+        usr = getattr(getattr(upd, "message", None), "from_user", None) or getattr(getattr(upd, "callback_query", None), "from_user", None)
+        if tgt is not None and usr is not None and not is_staff(usr.id) and time.time() - _ERR_NOTIFIED.get(usr.id, 0) > 60:
+            _ERR_NOTIFIED[usr.id] = time.time()
+            await bot.send_message(tgt.chat.id, "⚠️ یه مشکل موقت پیش اومد. لطفاً چند لحظه دیگه دوباره امتحان کن؛ اطلاعاتت سر جاشه 🙏")
+    except Exception as e2:  # noqa: BLE001
+        logging.warning("error notice to user failed: %s", e2)
     await report_error(bot, "پردازش پیام کاربر", exc)
     return True
 
@@ -8135,12 +11983,20 @@ def admin_dashboard_text(user_id):
                 f"{head}\n\n🔴 درخواست در انتظار: {n['unanswered']}\n🎫 تیکت باز: {n['open_tickets']}"
             )
         return (
-            f"{head} | 📅 {n['today']}\n\n"
-            f"💰 فروش امروز: {n['day_sales']} سفارش | {n['day_rev']:,} تومان\n"
-            f"💳 شارژ امروز: {n['charged_today']:,} تومان\n"
-            f"👥 کاربر جدید امروز: {n['new_today']} (کل: {n['total_users']})\n"
-            f"🔴 در انتظار تایید: {n['unanswered']}  |  🎫 تیکت باز: {n['open_tickets']}\n"
-            f"⏰ سرویس نزدیک انقضا (۳ روز): {expiring_soon_count(3)}"
+            f"{head}  ·  📅 {n['today']}\n"
+            "━━━━━━━━━━━━━━━\n"
+            "┌ 💰 <b>فروش امروز</b>\n"
+            f"│ 🛒 {n['day_sales']} سفارش  ·  <b>{n['day_rev']:,}</b> تومان\n"
+            f"│ 💳 کارت {n['card_today']:,}  ·  👛 کیف پول {n['wallet_sales_today']:,}\n"
+            f"│ 🏦 واریز واقعی: <b>{n['deposit_today']:,}</b> (شارژ {n['charged_today']:,})\n"
+            "└─────────\n"
+            "┌ 📌 <b>وضعیت لحظه‌ای</b>\n"
+            f"│ 👥 کاربر جدید: <b>{n['new_today']}</b>  (کل: {n['total_users']})\n"
+            f"│ 🔴 در انتظار تایید: <b>{n['unanswered']}</b>\n"
+            f"│ 🎫 تیکت باز: <b>{n['open_tickets']}</b>\n"
+            f"│ ⏰ نزدیک انقضا (۳ روز): <b>{expiring_soon_count(3)}</b>\n"
+            "└─────────"
+            + admin_yday_block(n)
         )
     except Exception as e:  # noqa: BLE001
         logging.warning("dashboard failed: %s", e)
@@ -8180,7 +12036,8 @@ def _bind_referral(user_id, arg):
     if not ref_id or ref_id == user_id:
         return
     with SessionLocal() as s:
-        if s.get(User, ref_id) is None:
+        ref = s.get(User, ref_id)
+        if ref is None or ref.referred_by == user_id:  # دعوت دوطرفه (و بن‌بست قفل) ممنوع
             return
         me = s.get(User, user_id)
         if me is not None and not me.referred_by:
@@ -8200,7 +12057,7 @@ async def fj_check_handler(call: types.CallbackQuery, state: FSMContext):
         call, build_welcome(call.from_user.id, call.from_user.first_name), main_inline_markup(call.from_user.id)
     )
     await call.bot.send_message(
-        chat_id=call.from_user.id, text="🔽 منوی پایین هم همیشه در دسترسته.", reply_markup=get_user_keyboard()
+        chat_id=call.from_user.id, text="🔽 منوی پایین هم همیشه در دسترسته.", reply_markup=get_user_keyboard(call.from_user.id)
     )
 
 
@@ -8208,7 +12065,7 @@ async def fj_check_handler(call: types.CallbackQuery, state: FSMContext):
 def club_view(user_id):
     cur_month = jalali_today().strftime("%Y/%m")
     with SessionLocal() as s:
-        user = s.get(User, user_id, with_for_update=True)
+        user = s.get(User, user_id)
         points = (user.points if user else 0) or 0
         count = ((user.purchase_count_current_month or 0) if (user and user.last_purchase_month == cur_month) else 0)
         total_cnt, total_spent = (
@@ -8231,6 +12088,8 @@ def club_view(user_id):
         out += "🎖 سطح فعلی: هنوز سطحی ندارید (با ۲ خرید در یک ماه به برنزی می‌رسید)\n"
     if next_need:
         out += f"🎯 تا سطح بعدی: {next_need - count} خرید دیگر\n"
+    if get_bool("club_bar_on") and get_bool("loyalty_on"):
+        out += club_tier_bar(count)
     if per > 0 and value > 0:
         out += f"\n💡 با هر {per:,} تومان خرید، ۱ امتیاز می‌گیرید و هر امتیاز {value:,} تومان اعتبار کیف پول است."
         if min_redeem > 0:
@@ -8259,7 +12118,7 @@ async def club_menu_handler(call: types.CallbackQuery, state: FSMContext):
 async def club_redeem_handler(call: types.CallbackQuery):
     value, min_redeem = get_int("club_point_value"), get_int("club_min_redeem")
     with SessionLocal() as s:
-        user = get_or_create_user(s, call.from_user.id)
+        user = get_or_create_user(s, call.from_user.id, lock=True)  # دابل‌کلیک دوبار اعتبار نمی‌دهد
         points = user.points or 0
         if not get_bool("club_on") or value <= 0 or points < max(1, min_redeem):
             await call.answer("امتیاز شما برای تبدیل کافی نیست.", show_alert=True)
@@ -8504,8 +12363,8 @@ async def pin_set_save(message: types.Message, state: FSMContext):
     raw = (message.text or "").translate(DIGITS_FA).strip()
     try:
         await message.delete()
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as _err:  # noqa: BLE001
+        logging.debug("silenced error in pin_set_save (line 9101): %s", _err)
     if raw == "-":
         set_setting("admin_pin_hash", "")
         note = "🔓 PIN حذف شد؛ از این به بعد کد تصادفی استفاده می‌شود."
@@ -8530,6 +12389,8 @@ async def _two_step_dispatch(message, state, action, arg):
     elif action == "setpin":
         await state.clear()
         await _ask_new_pin(message, state)
+    elif action == "gfa_go":
+        await _gfa_execute(message.bot, message.chat.id, message.from_user.id, state)
     else:
         await state.clear()
 
@@ -8545,8 +12406,8 @@ async def two_step_check(message: types.Message, state: FSMContext):
             set_setting("admin_pin_hash", pin_hash(entered))  # ارتقای هش قدیمی
         try:
             await message.delete()  # PIN در چت نماند
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as _err:  # noqa: BLE001
+            logging.warning("silenced error in two_step_check (line 9142): %s", _err)
     else:
         ok = bool(entered) and entered == str(data.get("cf_code", ""))
     if not ok:
@@ -8626,7 +12487,7 @@ UB_ITEMS = {
         dict(key="buy", label=BTN_BUY, cb="main_buy", wide=True),
         dict(key="trial", label="🎁 سرویس تست رایگان", cb="trial_request", wide=True, cond="trial"),
         dict(key="my", label=BTN_MY, cb="my_services_callback"),
-        dict(key="wallet", label=BTN_WALLET, cb="wallet_menu"),
+        dict(key="wallet", label=BTN_WALLET, cb="wallet_home"),
         dict(key="account", label=BTN_ACCOUNT, cb="back_to_account"),
         dict(key="support", label=BTN_SUPPORT, cb="support_menu"),
         dict(key="referral", label="🎁 دعوت دوستان", cb="referral_menu", wide=True),
@@ -8743,6 +12604,10 @@ def ub_build_rows(screen, user_id=None, ctx=None):
                 continue
             if cond == "link" and not ctx.get("has_link"):
                 continue
+            if cond == "wg" and not ctx.get("wg"):
+                continue
+            if cond == "admin" and not (user_id is not None and is_main(user_id)):
+                continue
             label = ub_label(screen, it)[:64]
             if it.get("url"):
                 url = channel_url()
@@ -8750,7 +12615,14 @@ def ub_build_rows(screen, user_id=None, ctx=None):
                     continue
                 btn = InlineKeyboardButton(text=label, url=url)
             else:
-                btn = InlineKeyboardButton(text=label, callback_data=it["cb"].replace("{id}", str(ctx.get("id", ""))))
+                btn = None
+                if it["key"] == "copy" and ctx.get("copy_text") and _COPY_BTN_OK and get_bool("copybtn_on"):
+                    try:
+                        btn = InlineKeyboardButton(text=label, copy_text=CopyTextButton(text=ctx["copy_text"]))
+                    except Exception:  # noqa: BLE001
+                        btn = None
+                if btn is None:
+                    btn = InlineKeyboardButton(text=label, callback_data=it["cb"].replace("{id}", str(ctx.get("id", ""))))
             entries.append((bool(it.get("wide")), btn))
         elif tok in customs:
             kind, label, url = customs[tok]
@@ -8816,7 +12688,7 @@ def ub_screen_view(screen):
                 b(text="⬇️", callback_data=f"ubmv_dn_{screen}_{tok}"),
             ]
         )
-    rows.append([b(text="➕ افزودن دکمه جدید", callback_data=f"acbadd_{pid}")])
+    rows.append([b(text="➕ دکمه جدید", callback_data=f"acbnew_{pid}")])
     cur_pat = layout_text(parse_layout(get_setting(f"upat_{screen}")))
     rows.append([b(text="🧩 چیدمان دلخواه" + (f": {cur_pat}" if cur_pat else ""), callback_data=f"ublay_{screen}")])
     rows.append([b(text="♻️ بازنشانی نام‌ها، ترتیب و نمایش", callback_data=f"ubreset_{screen}")])
@@ -8844,6 +12716,8 @@ def ub_item_view(screen, key):
         out += "\nℹ️ این دکمه فقط وقتی «باشگاه مشتریان» روشن باشد دیده می‌شود."
     if it.get("cond") == "sid":
         out += "\nℹ️ این دکمه فقط برای سرویس‌هایی که از یک پلن ثابت خریداری شده‌اند دیده می‌شود."
+    if it.get("cond") == "admin":
+        out += "\nℹ️ این دکمه فقط برای ادمین اصلی دیده می‌شود."
     if it.get("cond") == "link":
         out += "\nℹ️ این دکمه فقط وقتی کانفیگ شامل لینک باشد دیده می‌شود."
     if it.get("url"):
@@ -8864,7 +12738,9 @@ async def ub_home(call: types.CallbackQuery, state: FSMContext):
     await state.clear()
     b = InlineKeyboardButton
     rows = [[b(text=v["title"], callback_data=f"ubs_{k}")] for k, v in SCREENS.items()]
+    rows.append([b(text="🛒 مراحل خرید (چیدمان دکمه‌ها)", callback_data="ubshop")])
     rows.append([b(text="⌨️ کیبورد پایین صفحه (همیشه در دسترس)", callback_data="kbh")])
+    rows.append([b(text="🎨 رنگ دکمه‌ها", callback_data="bcol")])
     rows.append([b(text="🔙 بازگشت به پنل", callback_data="admin_home")])
     await edit_or_send(
         call,
@@ -8874,6 +12750,61 @@ async def ub_home(call: types.CallbackQuery, state: FSMContext):
         "ℹ️ کیبورد پایین صفحه جداگانه (دکمه‌ی ⌨️ بالا) و پلن‌ها از «مدیریت پلن‌ها» ویرایش می‌شوند.",
         InlineKeyboardMarkup(inline_keyboard=rows),
     )
+
+
+SHOP_STEPS = {
+    "1": "مرحله ۱ — انتخاب نوع پنل",
+    "2": "مرحله ۲ — انتخاب حجم/پلن",
+    "3": "مرحله ۳ — روش پرداخت",
+    "4": "پلن دلخواه — صفحه حجم/زمان/تعداد",
+}
+
+
+def _shop_lay_view(n):
+    return layout_menu_view(f"upat_shop{n}", f"slset_{n}_{{code}}", f"slcus_{n}", "ubshop", SHOP_STEPS[n])
+
+
+@dp.callback_query(F.data == "ubshop", MainAdmin())
+async def ub_shop_home(call: types.CallbackQuery, state: FSMContext):
+    await call.answer()
+    await state.clear()
+    b = InlineKeyboardButton
+    rows = []
+    for n, title in SHOP_STEPS.items():
+        cur = layout_text(parse_layout(get_setting(f"upat_shop{n}"))) or "پیش‌فرض"
+        rows.append([b(text=f"{title} ({cur})", callback_data=f"slay_{n}")])
+    rows.append([b(text="🔙 بازگشت", callback_data="ubh")])
+    await edit_or_send(
+        call,
+        "🛒 <b>چیدمان دکمه‌های مراحل خرید</b>\n\nبرای هر مرحله‌ی خرید می‌توانید تعداد دکمه در هر ردیف را دستی تعیین کنید "
+        "(مثلاً <code>1 2 2</code>). مرحله‌ی ۱ فقط روی دکمه‌های پنل‌ها، مرحله‌ی ۲ روی دکمه‌های پلن و مرحله‌ی ۳ روی دکمه‌های پرداخت اثر دارد. «پلن دلخواه» روی صفحه‌ی ➖/➕ حجم، زمان و تعداد اثر دارد (ترتیب دکمه‌ها: عنوان، کاهش، مقدار، افزایش برای هر بخش، بعد تأیید و بازگشت؛ پیش‌فرض: <code>1 3 1 3 1 3 1 1</code>).",
+        InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+
+
+@dp.callback_query(F.data.regexp(r"^slay_[1234]$"), MainAdmin())
+async def shop_lay_menu(call: types.CallbackQuery, state: FSMContext):
+    await call.answer()
+    await state.clear()
+    await edit_or_send(call, *_shop_lay_view(call.data.split("_")[1]))
+
+
+@dp.callback_query(F.data.regexp(r"^slset_[1234]_\d+$"), MainAdmin())
+async def shop_lay_set(call: types.CallbackQuery):
+    _, n, code = call.data.split("_")
+    set_setting(f"upat_shop{n}", "" if code == "0" else layout_text(parse_layout(" ".join(code))))
+    log_action(call.from_user.id, f"چیدمان مرحله‌ی خرید {n} ← {code}")
+    await call.answer("چیدمان ذخیره شد ✅")
+    await edit_or_send(call, *_shop_lay_view(n))
+
+
+@dp.callback_query(F.data.regexp(r"^slcus_[1234]$"), MainAdmin())
+async def shop_lay_custom(call: types.CallbackQuery, state: FSMContext):
+    n = call.data.split("_")[1]
+    await call.answer()
+    await state.set_state(PaymentState.layout_pattern)
+    await state.update_data(pat_key=f"upat_shop{n}", pat_back=f"slay_{n}")
+    await edit_or_send(call, LAYOUT_ASK, InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="انصراف", callback_data=f"slay_{n}")]]))
 
 
 @dp.callback_query(F.data.regexp(rf"^ubs_{UB_SCREEN_RE}$"), MainAdmin())
@@ -8988,6 +12919,34 @@ async def ub_layout_custom(call: types.CallbackQuery, state: FSMContext):
     await edit_or_send(call, LAYOUT_ASK, InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="انصراف", callback_data=f"ublay_{screen}")]]))
 
 
+def _apal_view():
+    return layout_menu_view("apat_admin", "apalset_{code}", "apalcus", "spage_adminui", "منوی اصلی پنل ادمین")
+
+
+@dp.callback_query(F.data == "apalay", MainAdmin())
+async def apal_menu(call: types.CallbackQuery, state: FSMContext):
+    await call.answer()
+    await state.clear()
+    await edit_or_send(call, *_apal_view())
+
+
+@dp.callback_query(F.data.regexp(r"^apalset_\d+$"), MainAdmin())
+async def apal_set(call: types.CallbackQuery):
+    code = call.data.split("_")[1]
+    set_setting("apat_admin", "" if code == "0" else layout_text(parse_layout(" ".join(code))))
+    log_action(call.from_user.id, f"چیدمان دکمه‌های پنل ادمین ← {code}")
+    await call.answer("چیدمان ذخیره شد ✅")
+    await edit_or_send(call, *_apal_view())
+
+
+@dp.callback_query(F.data == "apalcus", MainAdmin())
+async def apal_custom(call: types.CallbackQuery, state: FSMContext):
+    await call.answer()
+    await state.set_state(PaymentState.layout_pattern)
+    await state.update_data(pat_key="apat_admin", pat_back="apalay")
+    await edit_or_send(call, LAYOUT_ASK, InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="انصراف", callback_data="apalay")]]))
+
+
 @dp.callback_query(F.data.regexp(rf"^ubreset_{UB_SCREEN_RE}$"), MainAdmin())
 async def ub_reset_handler(call: types.CallbackQuery):
     screen = call.data.split("_")[1]
@@ -9018,12 +12977,26 @@ def _week_stats(s, start):
         or 0
     )
     start_iso, end_iso = start.isoformat(), (start + timedelta(days=7)).isoformat()
+    adj = stat_adjust_sum(s, start_iso, end_iso)
+    card = int(
+        s.query(func.coalesce(func.sum(Request.price), 0))
+        .filter(
+            Request.status == "answered", Request.req_type.in_(SALE_TYPES), *_excl(),
+            or_(Request.paid_wallet.is_(False), Request.paid_wallet.is_(None)), or_(*answered),
+        )
+        .scalar()
+        or 0
+    )
+    free = free_credit_sum(s, start_iso, end_iso)
+    wallet_sales = rev - card
+    deposit = charged + card + adj
     new_users = (
         s.query(func.count(User.user_id)).filter(User.joined_at >= start_iso, User.joined_at < end_iso).scalar() or 0
     )
     tickets = s.query(func.count(Ticket.id)).filter(or_(*[Ticket.created_at.like(f"{p}%") for p in prefixes])).scalar() or 0
     avg = float(s.query(func.avg(Rating.score)).filter(or_(*[Rating.created_at.like(f"{p}%") for p in prefixes])).scalar() or 0)
-    return dict(rev=rev, cnt=cnt, charged=charged, new_users=int(new_users), tickets=int(tickets), avg=avg)
+    refund, _rf_full = svc_refund_for_prefixes(s, prefixes)
+    return dict(rev=rev, cnt=cnt, charged=charged, card=card, wallet_sales=wallet_sales, deposit=deposit, adj=adj, free=free, new_users=int(new_users), tickets=int(tickets), avg=avg, refund=refund, net=rev - refund, net_cnt=cnt - _rf_full)
 
 
 def _delta(a, b):
@@ -9041,13 +13014,20 @@ def weekly_report_text():
     a = jdatetime.date.fromgregorian(date=today - timedelta(days=7)).strftime("%Y/%m/%d")
     z = jdatetime.date.fromgregorian(date=today - timedelta(days=1)).strftime("%Y/%m/%d")
     out = f"📆 <b>گزارش هفتگی</b> ({a} تا {z})\n<i>مقایسه با هفته قبل</i>\n\n"
-    out += f"💰 فروش: {cur['rev']:,} تومان ({cur['cnt']} سفارش) {_delta(cur['rev'], prev['rev'])}\n"
-    out += f"💳 شارژ کیف پول: {cur['charged']:,} تومان {_delta(cur['charged'], prev['charged'])}\n"
+    out += f"🛒 ارزش فروش: {cur['rev']:,} تومان ({cur['cnt']} سفارش) {_delta(cur['rev'], prev['rev'])}\n"
+    out += f"   ├ 💳 با کارت: {cur['card']:,}\n   └ 👛 از کیف پول: {cur['wallet_sales']:,}\n"
+    if cur["refund"] or prev["refund"]:
+        out += f"↩️ بازگشت وجه سرویس حذف‌شده: {cur['refund']:,} تومان\n💎 فروش خالص: {cur['net']:,} تومان ({cur['net_cnt']} سفارش) {_delta(cur['net'], prev['net'])}\n"
+    out += f"🏦 واریز واقعی: {cur['deposit']:,} تومان {_delta(cur['deposit'], prev['deposit'])}\n"
+    out += f"   ├ 💳 شارژ کیف پول: {cur['charged']:,} {_delta(cur['charged'], prev['charged'])}\n"
+    out += f"   └ 🛒 خرید مستقیم با کارت: {cur['card']:,}"
+    out += (f" | ✏️ اصلاح دستی {cur['adj']:+,}" if cur["adj"] else "") + "\n"
+    out += f"🎁 اعتبار رایگان اعطاشده: {cur['free']:,} تومان {_delta(cur['free'], prev['free'])}\n"
     out += f"👥 کاربر جدید: {cur['new_users']} {_delta(cur['new_users'], prev['new_users'])}\n"
     out += f"🎫 تیکت جدید: {cur['tickets']} {_delta(cur['tickets'], prev['tickets'])}\n"
     if cur["avg"] > 0:
         out += f"⭐ میانگین امتیاز: {cur['avg']:.2f}\n"
-    out += f"\n🔴 درخواست در انتظار: {stats_numbers()['unanswered']}"
+    out += f"\n🔴 درخواست در انتظار: {stats_numbers()['unanswered']}\n\n" + STAT_FOOTER
     return out
 
 
@@ -9094,6 +13074,13 @@ async def _run_restore(bot, chat_id, admin_id, state):
         buf = io.BytesIO()
         await bot.download(file_id, destination=buf)
         payload = parse_backup(buf.getvalue())
+        try:  # بکاپ خودکار قبل از بازیابی تا همیشه راه برگشت باشد
+            pre_data, pre_counts = await asyncio.to_thread(build_backup_full, False)
+            pre_cap = _backup_caption("🛡 بکاپ خودکار قبل از بازیابی", pre_counts, pre_data)
+            await send_backup(bot, chat_id, pre_cap, pre_data)
+            await _send_to_channels(bot, pre_data, pre_cap, "ev")
+        except Exception as e:  # noqa: BLE001
+            logging.warning("pre-restore backup failed: %s", e)
         await asyncio.to_thread(apply_backup, payload)
         refresh_menu_texts()
     except Exception as e:  # noqa: BLE001
@@ -9120,7 +13107,7 @@ async def backup_to_channel(call: types.CallbackQuery):
         return
     await call.answer("در حال ارسال...")
     try:
-        await send_backup(call.bot, chat_ref(chan), f"🧰 بکاپ دستی - {get_current_jalali()}")
+        await send_backup(call.bot, chat_ref(chan), f"🧰 بکاپ دستی - {get_current_jalali()}", pool="ev")
         log_action(call.from_user.id, "ارسال بکاپ به کانال")
         await call.message.answer("✅ بکاپ به کانال ارسال شد.")
     except Exception as e:  # noqa: BLE001
@@ -9138,14 +13125,40 @@ async def _do_sadmin_delete(target, rm):
 # ---------------------------------------------------------------------------
 # بکاپ و بازیابی
 # ---------------------------------------------------------------------------
-def build_backup_bytes():
-    payload = {"version": 1, "created_at": get_current_jalali(), "tables": {}}
+_SNAP = {"ts": 0.0}
+
+
+def build_backup_full(light=False):
+    """(bytes, counts) برمی‌گرداند. light=True فقط جدول‌های حیاتی را می‌گیرد و فایل «جزئی» علامت می‌خورد.
+    بعد از ساخت، خودِ فایل باز می‌شود تا از سالم بودن (رمزگذاری/فشرده‌سازی) مطمئن شویم."""
+    _SNAP["ts"] = time.time()  # زمان عکس‌برداری از دیتابیس (برای تطبیق با حذف‌های ثبت‌شده)
+    head = {"version": 1, "created_at": get_current_jalali()}
+    if light:
+        head["partial"] = True
+    counts = {}
+    table_parts = []
     with engine.connect() as conn:
         for table in Base.metadata.sorted_tables:
+            if light and table.name not in BACKUP_LIGHT_TABLES:
+                continue
             rows = conn.execute(table.select()).mappings().all()
-            payload["tables"][table.name] = [dict(r) for r in rows]
-    raw = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
-    return _pack_backup(raw)
+            counts[table.name] = len(rows)
+            # سریال‌سازی تکه‌تکه: json.dumps یک‌جا GIL را تا ثانیه‌ها نگه می‌دارد و event loop ربات را قفل می‌کند
+            chunks = []
+            for i in range(0, len(rows), 200):
+                part = json.dumps([dict(r) for r in rows[i : i + 200]], ensure_ascii=False, default=str)
+                chunks.append(part[1:-1])
+                time.sleep(0.002)  # فرصت دادن به event loop
+            table_parts.append(json.dumps(table.name, ensure_ascii=False) + ":[" + ",".join(c for c in chunks if c) + "]")
+    raw = (json.dumps(head, ensure_ascii=False)[:-1] + ',"tables":{' + ",".join(table_parts) + "}}").encode("utf-8")
+    data = _pack_backup(raw)
+    if _unpack_backup(data) != raw:
+        raise RuntimeError("تأیید سلامت بکاپ ناموفق بود (فایل بعد از بازگشایی با اصل یکی نیست).")
+    return data, counts
+
+
+def build_backup_bytes():
+    return build_backup_full(False)[0]
 
 
 _BACKUP_MAGIC = b"SWANENC1:"
@@ -9204,6 +13217,8 @@ def parse_backup(raw_bytes):
 def apply_backup(payload):
     tables = payload["tables"]
     ordered = list(Base.metadata.sorted_tables)
+    if payload.get("partial"):  # بکاپ سبک: فقط جدول‌های موجود در فایل جایگزین می‌شوند
+        ordered = [t for t in ordered if t.name in tables]
     with engine.begin() as conn:
         for t in reversed(ordered):
             conn.execute(t.delete())
@@ -9234,10 +13249,13 @@ def apply_backup(payload):
     _user_seen.clear()
 
 
-async def send_backup(bot, chat_id, caption, data=None):
+async def send_backup(bot, chat_id, caption, data=None, pool=None):
     data = data if data is not None else await asyncio.to_thread(build_backup_bytes)
     name = f"swan_backup_{now_iran().strftime('%Y%m%d_%H%M')}.json" + (".enc" if data.startswith(_BACKUP_MAGIC) else ".gz")
-    await bot.send_document(chat_id=chat_id, document=BufferedInputFile(data, filename=name), caption=caption)
+    msg = await bot.send_document(chat_id=chat_id, document=BufferedInputFile(data, filename=name), caption=caption)
+    if pool:
+        await _bk_track(bot, chat_id, msg.message_id, pool)
+    return msg
 
 
 @dp.callback_query(F.data == "admin_backup", MainAdmin())
@@ -9250,12 +13268,14 @@ async def admin_backup_menu(call: types.CallbackQuery, state: FSMContext):
             [b(text="📤 دریافت بکاپ (ربات + کانال)", callback_data="backup_now")],
             [b(text="📤 ارسال بکاپ به کانال خصوصی", callback_data="backup_to_channel")],
             [b(text="📥 بازیابی از فایل بکاپ", callback_data="backup_restore")],
+            [b(text="🧪 تست سلامت بکاپ", callback_data="backup_selftest")],
+            [b(text="🛠 مدیریت Railway و GitHub", callback_data="host_home")],
             [b(text="🔙 بازگشت به پنل", callback_data="admin_home")],
         ]
     )
     await edit_or_send(
         call,
-        "🧰 <b>بکاپ دیتابیس</b>\n\nبکاپ شامل کاربران، موجودی‌ها، سرویس‌ها، درخواست‌ها و تنظیمات است. "
+        "🧰 <b>بکاپ دیتابیس</b>\n\n" + _backup_status_text() + "\n\nبکاپ شامل کاربران، موجودی‌ها، سرویس‌ها، درخواست‌ها و تنظیمات است. "
         "فایل را جای امنی نگه دارید.",
         markup,
     )
@@ -9283,7 +13303,7 @@ async def backup_now(call: types.CallbackQuery):
         )
         return
     try:
-        await send_backup(call.bot, chat_ref(chan), caption, data)
+        await send_backup(call.bot, chat_ref(chan), caption, data, pool="ev")
         log_action(call.from_user.id, "ارسال بکاپ دستی به کانال")
         await call.message.answer("✅ بکاپ برای کانال هم ارسال شد.", reply_markup=back)
     except Exception as e:  # noqa: BLE001
@@ -9319,6 +13339,8 @@ async def backup_restore_file(message: types.Message, state: FSMContext):
         return
 
     summary = "\n".join(f"• {name}: {len(rows)}" for name, rows in payload["tables"].items())
+    if payload.get("partial"):
+        summary += "\n\nℹ️ این یک بکاپ سبک (جزئی) است؛ فقط جدول‌های بالا جایگزین می‌شوند و بقیه (لاگ‌ها، تیکت‌ها و…) دست‌نخورده می‌مانند."
     await state.update_data(restore_file_id=message.document.file_id)
     b = InlineKeyboardButton
     markup = InlineKeyboardMarkup(
@@ -9349,6 +13371,1039 @@ async def backup_restore_confirm(call: types.CallbackQuery, state: FSMContext):
     if await two_step_gate(call, state, "restore"):
         return
     await _run_restore(call.bot, call.message.chat.id, call.from_user.id, state)
+
+
+# ---------------------------------------------------------------------------
+# آپلود فایل به GitHub از داخل ربات (فقط ادمین اصلی)
+# توکن فقط از متغیر محیطی GITHUB_TOKEN خوانده می‌شود و هیچ‌جا ذخیره یا لاگ نمی‌شود.
+# ---------------------------------------------------------------------------
+DEFAULTS.update({"gh_repo": "swanvpn/Saman", "gh_branch": "main"})
+SETTINGS.update(
+    {
+        "gh_repo": dict(page="backup", type="text", label="ریپوی GitHub (owner/name)"),
+        "gh_branch": dict(page="backup", type="text", label="شاخهٔ GitHub (پیش‌فرض main)"),
+    }
+)
+GH_MAX_BYTES = 10 * 1024 * 1024
+
+
+def gh_conf():
+    token = (os.getenv("GITHUB_TOKEN") or "").strip()
+    repo = (get_setting("gh_repo") or "").strip() or DEFAULTS["gh_repo"]
+    branch = (get_setting("gh_branch") or "").strip() or "main"
+    return token, repo, branch
+
+
+def gh_clean_path(raw):
+    """مسیر فایل داخل ریپو را امن و تمیز می‌کند؛ در صورت نامعتبر بودن None."""
+    pth = (raw or "").strip().replace("\\", "/").lstrip("/")
+    if not pth or len(pth) > 200:
+        return None
+    parts = pth.split("/")
+    if any(x in ("", ".", "..", ".git") for x in parts):
+        return None
+    if not re.fullmatch(r"[\w.\- /()+]+", pth):
+        return None
+    return pth
+
+
+async def gh_api(method, url, token, payload=None):
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "swan-bot-uploader",
+    }
+    async with ClientSession(timeout=ClientTimeout(total=60)) as sess:
+        async with sess.request(method, url, headers=headers, json=payload) as r:
+            try:
+                data = await r.json(content_type=None)
+            except Exception:  # noqa: BLE001
+                data = {}
+            return r.status, data
+
+
+def gh_err_text(status, data):
+    msg = ""
+    if isinstance(data, dict):
+        msg = str(data.get("message") or "")[:160]
+    hints = {
+        401: "توکن نامعتبر یا منقضی است.",
+        403: "توکن دسترسی نوشتن ندارد (Contents: Read and write لازم است) یا محدودیت نرخ GitHub فعال شده.",
+        404: "ریپو پیدا نشد یا توکن به این ریپو دسترسی ندارد (نام ریپو و دسترسی Contents: Read and write را چک کنید).",
+        409: "تداخل در کامیت؛ چند ثانیه بعد دوباره امتحان کنید.",
+        422: "درخواست نامعتبر (مثلاً شاخهٔ اشتباه یا فایل تغییر کرده).",
+    }
+    return f"{hints.get(status, 'خطای ناشناخته')} (کد {status}) {esc(msg)}".strip()
+
+
+# ---------------------------------------------------------------------------
+# مدیریت GitHub و Railway از داخل ربات (فقط ادمین اصلی)
+# ---------------------------------------------------------------------------
+# GitHub: توکن از GITHUB_TOKEN (متغیر محیطی). Railway: توکن از RAILWAY_API_TOKEN و شناسه‌ها از
+# RAILWAY_PROJECT_ID / RAILWAY_ENVIRONMENT_ID / RAILWAY_SERVICE_ID که خود Railway داخل سرویس می‌گذارد.
+# نام فیلدهای API با introspection بررسی می‌شود تا اگر Railway چیزی را عوض کرد، خطای روشن بدهد.
+HOST_VAR_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+HOST_SENSITIVE_RE = re.compile(r"TOKEN|SECRET|PASSWORD|DATABASE|REDIS|BACKUP_KEY|ADMIN|PRIVATE", re.I)
+RW_STATUS_ICON = {
+    "SUCCESS": "🟢", "DEPLOYING": "🟡", "BUILDING": "🟡", "INITIALIZING": "🟡", "QUEUED": "🟡", "WAITING": "🟡",
+    "FAILED": "🔴", "CRASHED": "🔴", "REMOVED": "⚪️", "REMOVING": "⚪️", "SKIPPED": "⚪️", "SLEEPING": "💤",
+}
+
+
+def host_mask(value):
+    return f"•••• ({len(str(value or ''))} حرف)"
+
+
+def host_var_blocked(name, existing=None):
+    """نام متغیرهایی که از داخل ربات نباید دست‌کاری شوند؛ پیام خطا یا None."""
+    if name.upper().startswith("RAILWAY_"):
+        return "متغیرهای RAILWAY_* را خود Railway مدیریت می‌کند."
+    if name != "GITHUB_TOKEN" and HOST_SENSITIVE_RE.search(name):
+        return "این متغیر حساس است (توکن/رمز/دیتابیس)؛ آن را فقط از داشبورد Railway تغییر دهید."
+    return None
+
+
+def host_parse_var(text_):
+    """«NAME=VALUE» را به (name, value) تبدیل می‌کند؛ در صورت خطا (None, پیام)."""
+    if "=" not in (text_ or ""):
+        return None, "قالب درست: NAME=VALUE"
+    name, value = text_.split("=", 1)
+    name, value = name.strip(), value.strip()
+    if not HOST_VAR_RE.fullmatch(name):
+        return None, "نام متغیر فقط حرف/عدد/زیرخط انگلیسی و نباید با عدد شروع شود."
+    if not value:
+        return None, "مقدار خالی است."
+    return (name, value), None
+
+
+def host_back_kb(cb, text_="🔙 بازگشت"):
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=text_, callback_data=cb)]])
+
+
+# ------------------------------ Railway --------------------------------------
+_RW_ROOT, _RW_TMAP = {}, {}
+
+
+def rw_ids():
+    return tuple((os.environ.get(k) or "").strip() for k in ("RAILWAY_PROJECT_ID", "RAILWAY_ENVIRONMENT_ID", "RAILWAY_SERVICE_ID"))
+
+
+def rw_not_ready():
+    """اگر پیش‌نیازها کامل نیست، متن راهنما؛ وگرنه None."""
+    miss = []
+    if not (os.environ.get("RAILWAY_API_TOKEN") or "").strip():
+        miss.append("RAILWAY_API_TOKEN")
+    for k, v in zip(("RAILWAY_PROJECT_ID", "RAILWAY_ENVIRONMENT_ID", "RAILWAY_SERVICE_ID"), rw_ids()):
+        if not v:
+            miss.append(k)
+    if not miss:
+        return None
+    return (
+        "⚠️ این متغیرها ست نشده‌اند: " + "، ".join(f"<code>{m}</code>" for m in miss) + "\n\n"
+        "• <code>RAILWAY_API_TOKEN</code>: در railway.com/account/tokens یک توکن بسازید (Workspace را روی «No workspace» بگذارید) "
+        "و در Variables سرویس با همین نام بگذارید.\n"
+        "• شناسه‌های PROJECT/ENVIRONMENT/SERVICE را خود Railway موقع اجرای سرویس می‌گذارد؛ اگر نیستند یعنی ربات روی Railway اجرا نمی‌شود."
+    )
+
+
+async def rw_root_fields(kind):
+    if kind not in _RW_ROOT:
+        data = await _rw_gql("query($n:String!){ __type(name:$n){ fields{ name } } }", {"n": kind})
+        _RW_ROOT[kind] = {f["name"] for f in (data.get("__type") or {}).get("fields", [])}
+    return _RW_ROOT[kind]
+
+
+async def rw_need(kind, name):
+    if name not in await rw_root_fields(kind):
+        raise RuntimeError(f"این قابلیت در API فعلی Railway وجود ندارد ({name}).")
+
+
+async def rw_type_map(type_name):
+    """نام فیلد ← نام نوع پایه (برای object/input)؛ با introspection."""
+    if type_name not in _RW_TMAP:
+        q = "query($n:String!){ __type(name:$n){ fields{ name type{ %s } } inputFields{ name type{ %s } } } }" % (_RW_TYPEREF, _RW_TYPEREF)
+        info = (await _rw_gql(q, {"n": type_name})).get("__type") or {}
+        mp = {}
+        for fl in (info.get("fields") or []) + (info.get("inputFields") or []):
+            mp[fl["name"]] = _rw_base(fl["type"]).get("name")
+        _RW_TMAP[type_name] = mp
+    return _RW_TMAP[type_name]
+
+
+async def rw_sel(type_name, spec):
+    """فقط فیلدهایی را که واقعاً در schema هستند انتخاب می‌کند. spec: نام ← None | spec تو‌در‌تو."""
+    mp = await rw_type_map(type_name)
+    parts = []
+    for k, sub in spec.items():
+        if k not in mp:
+            continue
+        if sub is None:
+            parts.append(k)
+        else:
+            inner = await rw_sel(mp[k], sub)
+            if inner:
+                parts.append(f"{k} {{ {inner} }}")
+    return " ".join(parts)
+
+
+def _rw_meta(d):
+    m = (d or {}).get("meta")
+    if isinstance(m, str):
+        try:
+            m = json.loads(m)
+        except Exception:  # noqa: BLE001
+            m = {}
+    return m if isinstance(m, dict) else {}
+
+
+def _rw_when(iso):
+    try:
+        dt = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+        return dt.astimezone(iran_timezone).strftime("%m/%d %H:%M")
+    except Exception:  # noqa: BLE001
+        return str(iso or "—")[:16]
+
+
+async def rw_instance():
+    pid, eid, sid = rw_ids()
+    sel = await rw_sel("ServiceInstance", {
+        "serviceName": None, "startCommand": None, "buildCommand": None, "rootDirectory": None, "numReplicas": None,
+        "source": {"repo": None, "image": None},
+        "latestDeployment": {"id": None, "status": None, "createdAt": None, "meta": None},
+    })
+    if not sel:
+        raise RuntimeError("ساختار ServiceInstance در API پیدا نشد.")
+    data = await _rw_gql("query($s:String!,$e:String!){ serviceInstance(serviceId:$s, environmentId:$e){ %s } }" % sel, {"s": sid, "e": eid})
+    inst = data.get("serviceInstance") or {}
+    branch = ""
+    try:
+        if "deploymentTriggers" in await rw_root_fields("Query"):
+            tsel = await rw_sel("DeploymentTrigger", {"branch": None, "repository": None})
+            if "branch" in tsel:
+                td = await _rw_gql(
+                    "query($p:String!,$e:String!,$s:String!){ deploymentTriggers(projectId:$p, environmentId:$e, serviceId:$s){ edges{ node{ %s } } } }" % tsel,
+                    {"p": pid, "e": eid, "s": sid},
+                )
+                edges = ((td.get("deploymentTriggers") or {}).get("edges")) or []
+                if edges:
+                    branch = (edges[0].get("node") or {}).get("branch") or ""
+    except Exception as e:  # noqa: BLE001
+        logging.info("rw trigger lookup failed: %s", e)
+    inst["_branch"] = branch
+    return inst
+
+
+async def rw_deployments(first=6):
+    pid, eid, sid = rw_ids()
+    await rw_need("Query", "deployments")
+    sel = await rw_sel("Deployment", {"id": None, "status": None, "createdAt": None, "meta": None})
+    q = "query($p:String!,$e:String!,$s:String!,$n:Int){ deployments(first:$n, input:{projectId:$p, environmentId:$e, serviceId:$s}){ edges{ node{ %s } } } }" % sel
+    data = await _rw_gql(q, {"p": pid, "e": eid, "s": sid, "n": first})
+    return [(e.get("node") or {}) for e in ((data.get("deployments") or {}).get("edges") or [])]
+
+
+async def rw_logs(deployment_id, limit=40):
+    await rw_need("Query", "deploymentLogs")
+    sel = await rw_sel("Log", {"message": None, "timestamp": None, "severity": None})
+    data = await _rw_gql(
+        "query($d:String!,$n:Int){ deploymentLogs(deploymentId:$d, limit:$n){ %s } }" % sel, {"d": deployment_id, "n": limit}
+    )
+    return data.get("deploymentLogs") or []
+
+
+async def rw_variables():
+    pid, eid, sid = rw_ids()
+    await rw_need("Query", "variables")
+    data = await _rw_gql(
+        "query($p:String!,$e:String!,$s:String){ variables(projectId:$p, environmentId:$e, serviceId:$s) }", {"p": pid, "e": eid, "s": sid}
+    )
+    v = data.get("variables") or {}
+    return v if isinstance(v, dict) else {}
+
+
+async def rw_var_set(name, value):
+    pid, eid, sid = rw_ids()
+    await rw_need("Mutation", "variableUpsert")
+    inp = {"projectId": pid, "environmentId": eid, "serviceId": sid, "name": name, "value": value}
+    if "skipDeploys" in await rw_type_map("VariableUpsertInput"):
+        inp["skipDeploys"] = True
+    await _rw_gql("mutation($i:VariableUpsertInput!){ variableUpsert(input:$i) }", {"i": inp})
+
+
+async def rw_var_delete(name):
+    pid, eid, sid = rw_ids()
+    await rw_need("Mutation", "variableDelete")
+    await _rw_gql(
+        "mutation($i:VariableDeleteInput!){ variableDelete(input:$i) }",
+        {"i": {"projectId": pid, "environmentId": eid, "serviceId": sid, "name": name}},
+    )
+
+
+async def rw_action(act):
+    """deploy = دیپلوی آخرین کامیت، redeploy = ساخت مجدد دیپلوی فعلی، restart = ری‌استارت کانتینر."""
+    pid, eid, sid = rw_ids()
+    if act == "deploy":
+        await rw_need("Mutation", "serviceInstanceDeploy")
+        await _rw_gql("mutation($s:String!,$e:String!){ serviceInstanceDeploy(serviceId:$s, environmentId:$e, latestCommit:true) }", {"s": sid, "e": eid})
+    elif act == "redeploy":
+        await rw_need("Mutation", "serviceInstanceRedeploy")
+        await _rw_gql("mutation($s:String!,$e:String!){ serviceInstanceRedeploy(serviceId:$s, environmentId:$e) }", {"s": sid, "e": eid})
+    elif act == "restart":
+        await rw_need("Mutation", "deploymentRestart")
+        deps = await rw_deployments(1)
+        if not deps or not deps[0].get("id"):
+            raise RuntimeError("دیپلوی فعالی برای ری‌استارت پیدا نشد.")
+        await _rw_gql("mutation($d:String!){ deploymentRestart(id:$d) }", {"d": deps[0]["id"]})
+    else:
+        raise RuntimeError("عملیات نامعتبر.")
+
+
+async def rw_update_instance(field, value):
+    pid, eid, sid = rw_ids()
+    await rw_need("Mutation", "serviceInstanceUpdate")
+    if field not in await rw_type_map("ServiceInstanceUpdateInput"):
+        raise RuntimeError(f"فیلد {field} در API فعلی Railway پشتیبانی نمی‌شود.")
+    await _rw_gql(
+        "mutation($s:String!,$e:String,$i:ServiceInstanceUpdateInput!){ serviceInstanceUpdate(serviceId:$s, environmentId:$e, input:$i) }",
+        {"s": sid, "e": eid, "i": {field: value}},
+    )
+
+
+async def rw_connect_repo(repo, branch):
+    pid, eid, sid = rw_ids()
+    await rw_need("Mutation", "serviceConnect")
+    await _rw_gql(
+        "mutation($s:String!,$i:ServiceConnectInput!){ serviceConnect(id:$s, input:$i){ id } }",
+        {"s": sid, "i": {"repo": repo, "branch": branch}},
+    )
+
+
+RW_ACT_TEXT = {
+    "deploy": ("🚀 دیپلوی آخرین کامیت", "آخرین کامیت ریپو ساخته و دیپلوی می‌شود؛ ربات چند دقیقه ممکن است قطع شود."),
+    "redeploy": ("♻️ ری‌دیپلوی", "دیپلوی فعلی دوباره ساخته و اجرا می‌شود (برای اعمال متغیرهای جدید)."),
+    "restart": ("🔁 ری‌استارت", "کانتینر بدون ساخت مجدد ری‌استارت می‌شود."),
+}
+
+
+@dp.callback_query(F.data == "host_home", MainAdmin())
+async def host_home(call: types.CallbackQuery, state: FSMContext):
+    await call.answer()
+    await state.clear()
+    b = InlineKeyboardButton
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [b(text="🚆 مدیریت Railway", callback_data="rw_home"), b(text="🐙 مدیریت GitHub", callback_data="gh_home")],
+            [b(text="📊 مصرف Railway", callback_data="railway_usage")],
+            [b(text="🔙 بازگشت به پنل", callback_data="admin_home")],
+        ]
+    )
+    await edit_or_send(
+        call,
+        "🛠 <b>مدیریت Railway و GitHub</b>\n\n"
+        "از اینجا می‌توانید فایل‌های ریپو، دیپلوی، متغیرها، لاگ‌ها و تنظیمات سرویس را بدون رفتن به داشبورد مدیریت کنید.\n"
+        "⚠️ این بخش فقط وقتی کار می‌کند که ربات روشن باشد؛ اگر هیچ دیپلوی فعالی وجود ندارد، دیپلوی اول را باید از خود Railway بسازید.",
+        markup,
+    )
+
+
+@dp.callback_query(F.data == "rw_home", MainAdmin())
+async def rw_home(call: types.CallbackQuery, state: FSMContext):
+    await call.answer()
+    await state.clear()
+    b = InlineKeyboardButton
+    kb_back = host_back_kb("host_home")
+    nr = rw_not_ready()
+    if nr:
+        await edit_or_send(call, "🚆 <b>مدیریت Railway</b>\n\n" + nr, kb_back)
+        return
+    try:
+        inst = await rw_instance()
+    except Exception as e:  # noqa: BLE001
+        logging.warning("rw status failed: %s", e)
+        await edit_or_send(call, f"🚆 <b>مدیریت Railway</b>\n\n❌ خواندن وضعیت ناموفق بود:\n<code>{esc(err_text(e))}</code>", kb_back)
+        return
+    dep = inst.get("latestDeployment") or {}
+    meta = _rw_meta(dep)
+    src = inst.get("source") or {}
+    st = str(dep.get("status") or "—")
+    lines = [
+        "🚆 <b>مدیریت Railway</b>",
+        f"• سرویس: <b>{esc(str(inst.get('serviceName') or '—'))}</b>",
+        f"• منبع: {esc(str(src.get('repo') or src.get('image') or 'متصل نیست ❌'))}"
+        + (f" ({esc(inst['_branch'])})" if inst.get("_branch") else ""),
+        f"• Start Command: <code>{esc(str(inst.get('startCommand') or 'خالی (خودکار)'))}</code>",
+        f"• Build Command: <code>{esc(str(inst.get('buildCommand') or 'خالی (خودکار)'))}</code>",
+        f"• Replica: {esc(str(inst.get('numReplicas') or '—'))}",
+        f"• آخرین دیپلوی: {RW_STATUS_ICON.get(st, '⚪️')} {esc(st)} — {esc(_rw_when(dep.get('createdAt')))}",
+    ]
+    if meta.get("commitMessage"):
+        lines.append(f"• کامیت: {esc(str(meta['commitMessage']).splitlines()[0][:80])}")
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [b(text="🚀 دیپلوی آخرین کامیت", callback_data="rw_ask_deploy"), b(text="♻️ ری‌دیپلوی", callback_data="rw_ask_redeploy")],
+            [b(text="🔁 ری‌استارت", callback_data="rw_ask_restart"), b(text="📜 لاگ‌ها", callback_data="rw_logs")],
+            [b(text="🕘 تاریخچه دیپلوی", callback_data="rw_hist"), b(text="🔐 متغیرها", callback_data="rw_vars")],
+            [b(text="⚙️ Start/Build Command", callback_data="rw_cmds"), b(text="🔗 اتصال ریپو", callback_data="rw_connect")],
+            [b(text="🔄 تازه‌سازی", callback_data="rw_home"), b(text="🔙 بازگشت", callback_data="host_home")],
+        ]
+    )
+    await edit_or_send(call, "\n".join(lines), markup)
+
+
+@dp.callback_query(F.data == "rw_hist", MainAdmin())
+async def rw_hist(call: types.CallbackQuery):
+    await call.answer()
+    try:
+        deps = await rw_deployments(8)
+    except Exception as e:  # noqa: BLE001
+        await edit_or_send(call, f"❌ <code>{esc(err_text(e))}</code>", host_back_kb("rw_home"))
+        return
+    out = ["🕘 <b>تاریخچهٔ دیپلوی‌ها</b>\n"]
+    for d in deps:
+        st = str(d.get("status") or "—")
+        msg = str(_rw_meta(d).get("commitMessage") or "").splitlines()[:1]
+        out.append(f"{RW_STATUS_ICON.get(st, '⚪️')} {esc(st)} — {esc(_rw_when(d.get('createdAt')))}" + (f"\n   <i>{esc(msg[0][:60])}</i>" if msg else ""))
+    if len(out) == 1:
+        out.append("چیزی ثبت نشده.")
+    await edit_or_send(call, "\n".join(out), host_back_kb("rw_home"))
+
+
+@dp.callback_query(F.data == "rw_logs", MainAdmin())
+async def rw_logs_cb(call: types.CallbackQuery):
+    await call.answer("در حال دریافت...")
+    b = InlineKeyboardButton
+    kb = InlineKeyboardMarkup(inline_keyboard=[[b(text="🔄 تازه‌سازی", callback_data="rw_logs"), b(text="🔙 بازگشت", callback_data="rw_home")]])
+    try:
+        deps = await rw_deployments(1)
+        if not deps or not deps[0].get("id"):
+            await edit_or_send(call, "دیپلوی‌ای برای نمایش لاگ پیدا نشد.", kb)
+            return
+        logs = await rw_logs(deps[0]["id"], 40)
+    except Exception as e:  # noqa: BLE001
+        await edit_or_send(call, f"❌ <code>{esc(err_text(e))}</code>", kb)
+        return
+    rows = [f"{str(x.get('severity') or '')[:4]:4} {str(x.get('message') or '').replace(chr(10), ' ')[:160]}" for x in logs[-40:]]
+    body = esc("\n".join(rows)) or "لاگی نیست."
+    while len(body) > 3500:
+        body = body[body.index("\n") + 1 :]
+    await edit_or_send(call, f"📜 <b>لاگ آخرین دیپلوی</b>\n<pre>{body}</pre>", kb)
+
+
+@dp.callback_query(F.data.startswith("rw_ask_"), MainAdmin())
+async def rw_ask(call: types.CallbackQuery):
+    act = call.data[len("rw_ask_"):]
+    if act not in RW_ACT_TEXT:
+        await call.answer()
+        return
+    await call.answer()
+    title, desc = RW_ACT_TEXT[act]
+    b = InlineKeyboardButton
+    kb = InlineKeyboardMarkup(inline_keyboard=[[b(text="✅ بله، انجام بده", callback_data=f"rw_run_{act}")], [b(text="انصراف", callback_data="rw_home")]])
+    await edit_or_send(call, f"<b>{title}</b>\n\n{desc}\n\nمطمئنید؟", kb)
+
+
+@dp.callback_query(F.data.startswith("rw_run_"), MainAdmin())
+async def rw_run(call: types.CallbackQuery):
+    act = call.data[len("rw_run_"):]
+    if act not in RW_ACT_TEXT:
+        await call.answer()
+        return
+    await call.answer("در حال ارسال درخواست...")
+    try:
+        await rw_action(act)
+    except Exception as e:  # noqa: BLE001
+        await edit_or_send(call, f"❌ {RW_ACT_TEXT[act][0]} ناموفق بود:\n<code>{esc(err_text(e))}</code>", host_back_kb("rw_home"))
+        return
+    log_action(call.from_user.id, f"Railway: {act}")
+    await edit_or_send(call, f"✅ {RW_ACT_TEXT[act][0]}: درخواست ارسال شد.\nممکن است ربات چند دقیقه قطع و دوباره وصل شود.", host_back_kb("rw_home"))
+
+
+# ---- متغیرها ----
+@dp.callback_query(F.data == "rw_vars", MainAdmin())
+async def rw_vars(call: types.CallbackQuery, state: FSMContext):
+    await call.answer()
+    await state.clear()
+    b = InlineKeyboardButton
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [b(text="➕ افزودن / ویرایش", callback_data="rw_var_set"), b(text="🗑 حذف", callback_data="rw_var_del")],
+            [b(text="🔙 بازگشت", callback_data="rw_home")],
+        ]
+    )
+    try:
+        vs = await rw_variables()
+    except Exception as e:  # noqa: BLE001
+        await edit_or_send(call, f"❌ <code>{esc(err_text(e))}</code>", host_back_kb("rw_home"))
+        return
+    rows = [f"• <code>{esc(k)}</code> = {host_mask(v)}" for k, v in sorted(vs.items()) if not k.upper().startswith("RAILWAY_")]
+    await edit_or_send(
+        call,
+        "🔐 <b>متغیرهای سرویس</b> (مقدارها مخفی‌اند)\n\n" + ("\n".join(rows[:60]) or "متغیری نیست.")
+        + "\n\nℹ️ تغییر متغیر تا ری‌دیپلوی اعمال نمی‌شود.",
+        kb,
+    )
+
+
+@dp.callback_query(F.data == "rw_var_set", MainAdmin())
+async def rw_var_set_start(call: types.CallbackQuery, state: FSMContext):
+    await call.answer()
+    await state.set_state(PaymentState.host_wait_text)
+    await state.update_data(host_act="var_set")
+    await edit_or_send(
+        call,
+        "➕ متغیر را با قالب <code>NAME=VALUE</code> بفرستید.\nپیام شما بعد از خواندن خودکار پاک می‌شود.\n"
+        "متغیرهای حساس (توکن/رمز/دیتابیس) و RAILWAY_* از اینجا قابل تغییر نیستند.",
+        host_back_kb("rw_vars", "انصراف"),
+    )
+
+
+@dp.callback_query(F.data == "rw_var_del", MainAdmin())
+async def rw_var_del_list(call: types.CallbackQuery, state: FSMContext):
+    await call.answer()
+    try:
+        vs = await rw_variables()
+    except Exception as e:  # noqa: BLE001
+        await edit_or_send(call, f"❌ <code>{esc(err_text(e))}</code>", host_back_kb("rw_vars"))
+        return
+    names = [k for k in sorted(vs) if not host_var_blocked(k)][:40]
+    await state.update_data(rw_var_names=names)
+    b = InlineKeyboardButton
+    rows, row = [], []
+    for i, n in enumerate(names):
+        row.append(b(text=n[:28], callback_data=f"rw_vdc_{i}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([b(text="🔙 بازگشت", callback_data="rw_vars")])
+    await edit_or_send(call, "کدام متغیر حذف شود؟ (متغیرهای حساس در این لیست نیستند)", InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@dp.callback_query(F.data.startswith("rw_vdc_"), MainAdmin())
+async def rw_var_del_confirm(call: types.CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    names = data.get("rw_var_names") or []
+    try:
+        name = names[int(call.data[len("rw_vdc_"):])]
+    except (ValueError, IndexError):
+        await call.answer("منقضی شده؛ دوباره باز کنید.", show_alert=True)
+        return
+    await call.answer()
+    b = InlineKeyboardButton
+    kb = InlineKeyboardMarkup(inline_keyboard=[[b(text="✅ بله، حذف کن", callback_data=f"rw_vdd_{call.data[len('rw_vdc_'):]}")], [b(text="انصراف", callback_data="rw_vars")]])
+    await edit_or_send(call, f"متغیر <code>{esc(name)}</code> حذف شود؟", kb)
+
+
+@dp.callback_query(F.data.startswith("rw_vdd_"), MainAdmin())
+async def rw_var_del_do(call: types.CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    names = data.get("rw_var_names") or []
+    try:
+        name = names[int(call.data[len("rw_vdd_"):])]
+    except (ValueError, IndexError):
+        await call.answer("منقضی شده؛ دوباره باز کنید.", show_alert=True)
+        return
+    if host_var_blocked(name):
+        await call.answer("این متغیر قابل حذف نیست.", show_alert=True)
+        return
+    await call.answer("در حال حذف...")
+    try:
+        await rw_var_delete(name)
+    except Exception as e:  # noqa: BLE001
+        await edit_or_send(call, f"❌ <code>{esc(err_text(e))}</code>", host_back_kb("rw_vars"))
+        return
+    log_action(call.from_user.id, f"Railway: حذف متغیر {name}")
+    await edit_or_send(call, f"✅ <code>{esc(name)}</code> حذف شد.\nبرای اعمال، ری‌دیپلوی کنید.", host_back_kb("rw_vars"))
+
+
+# ---- Start / Build command و اتصال ریپو ----
+@dp.callback_query(F.data == "rw_cmds", MainAdmin())
+async def rw_cmds(call: types.CallbackQuery, state: FSMContext):
+    await call.answer()
+    await state.clear()
+    try:
+        inst = await rw_instance()
+    except Exception as e:  # noqa: BLE001
+        await edit_or_send(call, f"❌ <code>{esc(err_text(e))}</code>", host_back_kb("rw_home"))
+        return
+    b = InlineKeyboardButton
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [b(text="✏️ Start Command", callback_data="rw_cmd_start"), b(text="✏️ Build Command", callback_data="rw_cmd_build")],
+            [b(text="🔙 بازگشت", callback_data="rw_home")],
+        ]
+    )
+    await edit_or_send(
+        call,
+        "⚙️ <b>دستورهای سرویس</b>\n\n"
+        f"• Start: <code>{esc(str(inst.get('startCommand') or 'خالی'))}</code>\n"
+        f"• Build: <code>{esc(str(inst.get('buildCommand') or 'خالی'))}</code>\n\n"
+        "قاعده: Build Command خالی بماند و Start Command مثلاً <code>python main.py</code> باشد. این دو نباید یکی باشند.\n"
+        "⚠️ دستور اشتباه ربات را بالا نمی‌آورد.",
+        kb,
+    )
+
+
+@dp.callback_query(F.data.in_({"rw_cmd_start", "rw_cmd_build"}), MainAdmin())
+async def rw_cmd_edit(call: types.CallbackQuery, state: FSMContext):
+    await call.answer()
+    which = "start" if call.data == "rw_cmd_start" else "build"
+    await state.set_state(PaymentState.host_wait_text)
+    await state.update_data(host_act=f"cmd_{which}")
+    await edit_or_send(
+        call,
+        f"✏️ دستور جدید {'Start' if which == 'start' else 'Build'} را بفرستید.\nبرای خالی کردن (حالت خودکار) فقط <code>-</code> بفرستید.",
+        host_back_kb("rw_cmds", "انصراف"),
+    )
+
+
+@dp.callback_query(F.data == "rw_cmd_apply", MainAdmin())
+async def rw_cmd_apply(call: types.CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    which, val = data.get("rw_cmd_which"), data.get("rw_cmd_val")
+    if which not in ("start", "build"):
+        await call.answer("منقضی شده.", show_alert=True)
+        return
+    await call.answer("در حال اعمال...")
+    try:
+        await rw_update_instance("startCommand" if which == "start" else "buildCommand", val or None)
+    except Exception as e:  # noqa: BLE001
+        await edit_or_send(call, f"❌ <code>{esc(err_text(e))}</code>", host_back_kb("rw_cmds"))
+        return
+    await state.clear()
+    log_action(call.from_user.id, f"Railway: تغییر {which} command")
+    await edit_or_send(call, "✅ ذخیره شد. برای اعمال، «ری‌دیپلوی» یا «دیپلوی آخرین کامیت» را بزنید.", host_back_kb("rw_home"))
+
+
+@dp.callback_query(F.data == "rw_connect", MainAdmin())
+async def rw_connect(call: types.CallbackQuery):
+    await call.answer()
+    _t, repo, branch = gh_conf()
+    b = InlineKeyboardButton
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [b(text=f"✅ اتصال به {repo} ({branch})"[:60], callback_data="rw_connect_do")],
+            [b(text="✏️ تغییر ریپو", callback_data="sedit_gh_repo"), b(text="✏️ تغییر شاخه", callback_data="sedit_gh_branch")],
+            [b(text="🔙 بازگشت", callback_data="rw_home")],
+        ]
+    )
+    await edit_or_send(
+        call,
+        "🔗 <b>اتصال سرویس به ریپوی GitHub</b>\n\n"
+        f"ریپو: <code>{esc(repo)}</code>\nشاخه: <code>{esc(branch)}</code>\n\n"
+        "با اتصال، هر Commit جدید خودکار دیپلوی می‌شود. اپ Railway باید به این ریپو در GitHub دسترسی داشته باشد.",
+        kb,
+    )
+
+
+@dp.callback_query(F.data == "rw_connect_do", MainAdmin())
+async def rw_connect_do(call: types.CallbackQuery):
+    _t, repo, branch = gh_conf()
+    await call.answer("در حال اتصال...")
+    try:
+        await rw_connect_repo(repo, branch)
+    except Exception as e:  # noqa: BLE001
+        await edit_or_send(call, f"❌ اتصال ناموفق بود:\n<code>{esc(err_text(e))}</code>", host_back_kb("rw_home"))
+        return
+    log_action(call.from_user.id, f"Railway: اتصال به {repo}@{branch}")
+    await edit_or_send(call, f"✅ سرویس به <code>{esc(repo)}</code> ({esc(branch)}) وصل شد.\nاگر دیپلوی خودکار شروع نشد، «دیپلوی آخرین کامیت» را بزنید.", host_back_kb("rw_home"))
+
+
+# ------------------------------ GitHub ---------------------------------------
+async def gh_repo_info():
+    token, repo, _branch = gh_conf()
+    st, data = await gh_api("GET", f"https://api.github.com/repos/{repo}", token)
+    return st, data
+
+
+def gh_home_markup():
+    b = InlineKeyboardButton
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [b(text="📤 آپلود فایل", callback_data="gh_upload"), b(text="🗑 حذف فایل", callback_data="gh_del")],
+            [b(text="🕘 آخرین کامیت‌ها", callback_data="gh_commits"), b(text="📁 فایل‌های ریپو", callback_data="gh_files")],
+            [b(text="✏️ ریپو", callback_data="sedit_gh_repo"), b(text="✏️ شاخه", callback_data="sedit_gh_branch")],
+            [b(text="🔑 ثبت/تغییر توکن", callback_data="gh_token")],
+            [b(text="🔄 تازه‌سازی", callback_data="gh_home"), b(text="🔙 بازگشت", callback_data="host_home")],
+        ]
+    )
+
+
+@dp.callback_query(F.data == "gh_home", MainAdmin())
+async def gh_home(call: types.CallbackQuery, state: FSMContext):
+    await call.answer()
+    await state.clear()
+    token, repo, branch = gh_conf()
+    lines = ["🐙 <b>مدیریت GitHub</b>", f"• ریپو: <code>{esc(repo)}</code>", f"• شاخه: <code>{esc(branch)}</code>"]
+    if not token:
+        lines.append("• توکن: ❌ تنظیم نشده")
+        lines.append(
+            "\nبرای ساخت توکن: GitHub ← Settings ← Developer settings ← Fine-grained tokens؛ فقط همین ریپو، دسترسی "
+            "<b>Contents: Read and write</b>. سپس «🔑 ثبت/تغییر توکن» را بزنید (یا در Railway متغیر GITHUB_TOKEN را بگذارید)."
+        )
+    else:
+        try:
+            st, data = await gh_repo_info()
+        except Exception as e:  # noqa: BLE001
+            st, data = 0, {"message": err_text(e)}
+        if st == 200 and isinstance(data, dict):
+            perm = (data.get("permissions") or {}).get("push")
+            lines.append("• توکن: ✅ معتبر")
+            lines.append(f"• دسترسی نوشتن: {'✅' if perm else '❌ (توکن فقط خواندن دارد)'}")
+            lines.append(f"• خصوصی: {'بله' if data.get('private') else 'خیر'} | شاخهٔ پیش‌فرض: <code>{esc(str(data.get('default_branch')))}</code>")
+        else:
+            lines.append(f"• توکن/ریپو: ❌ {gh_err_text(st, data)}")
+    await edit_or_send(call, "\n".join(lines), gh_home_markup())
+
+
+@dp.callback_query(F.data == "gh_commits", MainAdmin())
+async def gh_commits(call: types.CallbackQuery):
+    token, repo, branch = gh_conf()
+    if not token:
+        await call.answer("ابتدا توکن GitHub را ثبت کنید.", show_alert=True)
+        return
+    await call.answer()
+    try:
+        st, data = await gh_api("GET", f"https://api.github.com/repos/{repo}/commits?sha={branch}&per_page=8", token)
+    except Exception as e:  # noqa: BLE001
+        await edit_or_send(call, f"❌ <code>{esc(err_text(e))}</code>", host_back_kb("gh_home"))
+        return
+    if st != 200 or not isinstance(data, list):
+        await edit_or_send(call, f"❌ {gh_err_text(st, data)}", host_back_kb("gh_home"))
+        return
+    out = [f"🕘 <b>آخرین کامیت‌ها</b> ({esc(branch)})\n"]
+    for c in data:
+        cm = c.get("commit") or {}
+        when = str(((cm.get("author") or {}).get("date")) or "")[:16].replace("T", " ")
+        out.append(f"• <code>{str(c.get('sha') or '')[:7]}</code> {esc(when)}\n  {esc(str(cm.get('message') or '').splitlines()[0][:70])}")
+    await edit_or_send(call, "\n".join(out), host_back_kb("gh_home"))
+
+
+@dp.callback_query(F.data == "gh_files", MainAdmin())
+async def gh_files(call: types.CallbackQuery):
+    token, repo, branch = gh_conf()
+    if not token:
+        await call.answer("ابتدا توکن GitHub را ثبت کنید.", show_alert=True)
+        return
+    await call.answer()
+    try:
+        st, data = await gh_api("GET", f"https://api.github.com/repos/{repo}/contents/?ref={branch}", token)
+    except Exception as e:  # noqa: BLE001
+        await edit_or_send(call, f"❌ <code>{esc(err_text(e))}</code>", host_back_kb("gh_home"))
+        return
+    if st != 200 or not isinstance(data, list):
+        await edit_or_send(call, f"❌ {gh_err_text(st, data)}", host_back_kb("gh_home"))
+        return
+    rows = []
+    for it in data[:50]:
+        icon = "📁" if it.get("type") == "dir" else "📄"
+        size = "" if it.get("type") == "dir" else f" — {int(it.get('size') or 0) / 1024:.1f} KB"
+        rows.append(f"{icon} <code>{esc(str(it.get('name')))}</code>{size}")
+    await edit_or_send(call, "📁 <b>فایل‌های ریپو (ریشه)</b>\n\n" + ("\n".join(rows) or "خالی است."), host_back_kb("gh_home"))
+
+
+@dp.callback_query(F.data == "gh_del", MainAdmin())
+async def gh_del_start(call: types.CallbackQuery, state: FSMContext):
+    token, _r, _b = gh_conf()
+    if not token:
+        await call.answer("ابتدا توکن GitHub را ثبت کنید.", show_alert=True)
+        return
+    await call.answer()
+    await state.set_state(PaymentState.host_wait_text)
+    await state.update_data(host_act="gh_delete")
+    await edit_or_send(call, "🗑 مسیر فایلی که باید از ریپو حذف شود را بفرستید (مثلاً <code>old/test.py</code>).\nحذف <code>main.py</code> مجاز نیست.", host_back_kb("gh_home", "انصراف"))
+
+
+@dp.callback_query(F.data == "gh_del_do", MainAdmin())
+async def gh_del_do(call: types.CallbackQuery, state: FSMContext):
+    data_ = await state.get_data()
+    path = data_.get("gh_del_path")
+    token, repo, branch = gh_conf()
+    if not (path and token):
+        await call.answer("منقضی شده.", show_alert=True)
+        return
+    await call.answer("در حال حذف...")
+    try:
+        url = f"https://api.github.com/repos/{repo}/contents/{path}"
+        st, info = await gh_api("GET", f"{url}?ref={branch}", token)
+        if st != 200 or not isinstance(info, dict) or not info.get("sha"):
+            await edit_or_send(call, f"❌ {gh_err_text(st, info)}", host_back_kb("gh_home"))
+            return
+        st, res = await gh_api("DELETE", url, token, {"message": f"Delete {path} via bot", "sha": info["sha"], "branch": branch})
+    except Exception as e:  # noqa: BLE001
+        await edit_or_send(call, f"❌ <code>{esc(err_text(e))}</code>", host_back_kb("gh_home"))
+        return
+    await state.clear()
+    if st == 200:
+        log_action(call.from_user.id, f"حذف فایل از GitHub: {path}")
+        await edit_or_send(call, f"✅ <code>{esc(path)}</code> از ریپو حذف شد.", host_back_kb("gh_home"))
+    else:
+        await edit_or_send(call, f"❌ {gh_err_text(st, res)}", host_back_kb("gh_home"))
+
+
+@dp.callback_query(F.data == "gh_token", MainAdmin())
+async def gh_token_start(call: types.CallbackQuery, state: FSMContext):
+    await call.answer()
+    await state.set_state(PaymentState.host_wait_text)
+    await state.update_data(host_act="gh_token")
+    await edit_or_send(
+        call,
+        "🔑 توکن GitHub را بفرستید. پیام شما بلافاصله پاک می‌شود.\n"
+        "توکن فقط به‌صورت متغیر GITHUB_TOKEN در Railway ذخیره می‌شود (نه در دیتابیس یا بکاپ).\n"
+        "اگر RAILWAY_API_TOKEN ست نباشد، توکن فقط تا ری‌استارت بعدی کار می‌کند و باید در Railway هم دستی ثبت شود.",
+        host_back_kb("gh_home", "انصراف"),
+    )
+
+
+# ---- دریافت متن ورودی برای همهٔ حالت‌ها ----
+@dp.message(PaymentState.host_wait_text, MainAdmin(), F.text)
+async def host_text_input(message: types.Message, state: FSMContext):
+    data = await state.get_data()
+    act = data.get("host_act")
+    text_ = (message.text or "").strip()
+    b = InlineKeyboardButton
+
+    if act == "var_set":
+        try:
+            await message.delete()  # ممکن است مقدار محرمانه باشد
+        except Exception:  # noqa: BLE001
+            pass
+        parsed, err = host_parse_var(text_)
+        if err:
+            await message.answer(f"❌ {err}")
+            return
+        name, value = parsed
+        blocked = host_var_blocked(name)
+        if blocked:
+            await message.answer(f"❌ {blocked}")
+            return
+        try:
+            await rw_var_set(name, value)
+        except Exception as e:  # noqa: BLE001
+            await message.answer(f"❌ <code>{esc(err_text(e))}</code>")
+            return
+        await state.clear()
+        log_action(message.from_user.id, f"Railway: ثبت متغیر {name}")
+        kb = InlineKeyboardMarkup(inline_keyboard=[[b(text="♻️ ری‌دیپلوی الان", callback_data="rw_ask_redeploy")], [b(text="🔙 متغیرها", callback_data="rw_vars")]])
+        await message.answer(f"✅ <code>{esc(name)}</code> ذخیره شد (مقدار: {host_mask(value)}).\nبرای اعمال، ری‌دیپلوی کنید.", reply_markup=kb)
+        return
+
+    if act in ("cmd_start", "cmd_build"):
+        which = "start" if act == "cmd_start" else "build"
+        val = "" if text_ == "-" else text_
+        if len(val) > 300 or "\n" in val:
+            await message.answer("❌ دستور باید تک‌خطی و کوتاه (حداکثر ۳۰۰ حرف) باشد.")
+            return
+        try:
+            inst = await rw_instance()
+        except Exception as e:  # noqa: BLE001
+            await message.answer(f"❌ <code>{esc(err_text(e))}</code>")
+            return
+        other = str(inst.get("buildCommand" if which == "start" else "startCommand") or "").strip()
+        if val and other and val == other:
+            await message.answer("❌ Start و Build Command نباید یکی باشند (Railway همین را رد می‌کند).")
+            return
+        await state.update_data(rw_cmd_which=which, rw_cmd_val=val)
+        kb = InlineKeyboardMarkup(inline_keyboard=[[b(text="✅ اعمال", callback_data="rw_cmd_apply")], [b(text="انصراف", callback_data="rw_cmds")]])
+        await message.answer(
+            f"{'Start' if which == 'start' else 'Build'} Command جدید:\n<code>{esc(val) if val else 'خالی (خودکار)'}</code>\n\nاعمال شود؟", reply_markup=kb
+        )
+        return
+
+    if act == "gh_delete":
+        path = gh_clean_path(text_)
+        if not path:
+            await message.answer("❌ مسیر نامعتبر است.")
+            return
+        if path == "main.py":
+            await message.answer("❌ حذف main.py مجاز نیست.")
+            return
+        await state.update_data(gh_del_path=path)
+        kb = InlineKeyboardMarkup(inline_keyboard=[[b(text="✅ بله، حذف کن", callback_data="gh_del_do")], [b(text="انصراف", callback_data="gh_home")]])
+        await message.answer(f"فایل <code>{esc(path)}</code> از ریپو حذف شود؟", reply_markup=kb)
+        return
+
+    if act == "gh_token":
+        try:
+            await message.delete()
+        except Exception:  # noqa: BLE001
+            pass
+        tok = text_.strip()
+        if not re.fullmatch(r"[A-Za-z0-9_\-]{20,300}", tok):
+            await message.answer("❌ قالب توکن معتبر نیست.")
+            return
+        _t, repo, _br = gh_conf()
+        try:
+            st, info = await gh_api("GET", f"https://api.github.com/repos/{repo}", tok)
+        except Exception as e:  # noqa: BLE001
+            await message.answer(f"❌ ارتباط با GitHub ناموفق بود: {err_text(e)}")
+            return
+        if st != 200:
+            await message.answer(f"❌ توکن رد شد: {gh_err_text(st, info)}")
+            return
+        os.environ["GITHUB_TOKEN"] = tok
+        saved = "فقط تا ری‌استارت بعدی فعال است؛ آن را در Railway ← Variables هم با نام GITHUB_TOKEN بگذارید."
+        if not rw_not_ready():
+            try:
+                await rw_var_set("GITHUB_TOKEN", tok)
+                saved = "در متغیرهای Railway هم ذخیره شد."
+            except Exception as e:  # noqa: BLE001
+                logging.warning("save GITHUB_TOKEN to railway failed: %s", e)
+        await state.clear()
+        log_action(message.from_user.id, "ثبت توکن GitHub")
+        await message.answer(f"✅ توکن معتبر است و فعال شد.\n{saved}", reply_markup=host_back_kb("gh_home"))
+        return
+
+    await state.clear()
+
+
+
+@dp.callback_query(F.data == "gh_upload", MainAdmin())
+async def gh_upload_start(call: types.CallbackQuery, state: FSMContext):
+    token, _repo, _branch = gh_conf()
+    if not token:
+        await call.answer("ابتدا GITHUB_TOKEN را در Railway تنظیم کنید.", show_alert=True)
+        return
+    await call.answer()
+    await state.set_state(PaymentState.gh_wait_file)
+    b = InlineKeyboardButton
+    markup = InlineKeyboardMarkup(inline_keyboard=[[b(text="انصراف", callback_data="gh_home")]])
+    await edit_or_send(
+        call,
+        "📤 فایل را به‌صورت <b>فایل (Document)</b> بفرستید.\n\n"
+        "• نام فایل همان مسیر در ریپو می‌شود (مثلاً <code>main.py</code>).\n"
+        "• برای مسیر دیگر، در «کپشن» فایل بنویسید، مثلاً <code>folder/main.py</code>.\n"
+        "• فایل‌های .py قبل از آپلود از نظر سینتکس بررسی می‌شوند.",
+        markup,
+    )
+
+
+@dp.message(PaymentState.gh_wait_file, MainAdmin(), F.document)
+async def gh_got_file(message: types.Message, state: FSMContext):
+    token, repo, branch = gh_conf()
+    doc = message.document
+    if not token:
+        await message.answer("❌ GITHUB_TOKEN تنظیم نشده است.")
+        return
+    if (doc.file_size or 0) > GH_MAX_BYTES:
+        await message.answer("❌ حجم فایل بیشتر از ۱۰ مگابایت است.")
+        return
+    path = gh_clean_path(message.caption or doc.file_name or "")
+    if not path:
+        await message.answer("❌ مسیر فایل نامعتبر است. نام فایل را عوض کنید یا مسیر درست را در کپشن بنویسید.")
+        return
+    buf = io.BytesIO()
+    try:
+        await message.bot.download(doc.file_id, destination=buf)
+    except Exception as e:  # noqa: BLE001
+        await message.answer(f"❌ دانلود فایل ناموفق بود: {err_text(e)}")
+        return
+    raw = buf.getvalue()
+    if path.endswith(".py"):
+        try:
+            await asyncio.to_thread(lambda: compile(raw, path, "exec"))
+        except SyntaxError as e:
+            await message.answer(
+                f"❌ خطای سینتکس در فایل پایتون؛ آپلود انجام نشد:\n<code>خط {e.lineno}: {esc(str(e.msg))}</code>"
+            )
+            return
+    exists_txt = ""
+    try:
+        st, data = await gh_api("GET", f"https://api.github.com/repos/{repo}/contents/{path}?ref={branch}", token)
+        if st == 200 and isinstance(data, dict) and data.get("sha"):
+            exists_txt = "🔁 فایل موجود در ریپو <b>جایگزین</b> می‌شود."
+        elif st == 404:
+            # ۴۰۴ هم برای «فایل نیست» می‌آید و هم برای «ریپو/دسترسی نیست»؛ اول خودِ ریپو را چک می‌کنیم
+            rst, rdata = await gh_api("GET", f"https://api.github.com/repos/{repo}", token)
+            if rst != 200:
+                await message.answer(
+                    f"❌ توکن به ریپو <code>{esc(repo)}</code> دسترسی ندارد یا نام ریپو اشتباه است (کد {rst}).\n\n"
+                    "۱) نام ریپو را دقیق (حروف بزرگ/کوچک) در تنظیمات بکاپ/GitHub چک کنید.\n"
+                    "۲) اگر توکن Fine-grained است: در بخش Repository access همین ریپو را انتخاب کنید و "
+                    "<b>Contents: Read and write</b> بدهید. اگر ریپو برای یک Organization است، باید Resource owner همان سازمان باشد "
+                    "و ادمین سازمان توکن را تأیید کند.\n"
+                    "۳) یا توکن Classic با دسترسی <code>repo</code> بسازید و دوباره «🔑 ثبت/تغییر توکن» را بزنید."
+                )
+                return
+            exists_txt = "🆕 فایل جدید ساخته می‌شود."
+        else:
+            await message.answer(f"❌ بررسی ریپو ناموفق بود: {gh_err_text(st, data)}")
+            return
+    except Exception as e:  # noqa: BLE001
+        await message.answer(f"❌ ارتباط با GitHub ناموفق بود: {err_text(e)}")
+        return
+    await state.update_data(gh_file_id=doc.file_id, gh_path=path)
+    warn = ""
+    if path == "main.py":
+        warn = "\n\n⚠️ این فایل اصلی ربات است؛ بعد از دیپلوی، ربات چند دقیقه ری‌استارت می‌شود."
+    b = InlineKeyboardButton
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [b(text="✅ تایید و آپلود", callback_data="gh_confirm")],
+            [b(text="انصراف", callback_data="gh_home")],
+        ]
+    )
+    await message.answer(
+        f"📄 مسیر: <code>{esc(path)}</code>\n📦 حجم: {len(raw) / 1024:.1f} KB\n"
+        f"🐙 ریپو: <code>{esc(repo)}</code> ({esc(branch)})\n{exists_txt}{warn}\n\nآپلود شود؟",
+        reply_markup=markup,
+    )
+
+
+@dp.message(PaymentState.gh_wait_file, MainAdmin())
+async def gh_not_file(message: types.Message):
+    await message.answer("لطفاً فایل را به‌صورت Document بفرستید (نه عکس یا متن).")
+
+
+@dp.callback_query(F.data == "gh_confirm", MainAdmin())
+async def gh_confirm(call: types.CallbackQuery, state: FSMContext):
+    import base64 as _b64
+
+    data_ = await state.get_data()
+    file_id, path = data_.get("gh_file_id"), data_.get("gh_path")
+    token, repo, branch = gh_conf()
+    if not (file_id and path and token):
+        await call.answer("درخواست منقضی شده است.", show_alert=True)
+        return
+    await call.answer("در حال آپلود...")
+    back = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 بازگشت", callback_data="gh_home")]])
+    try:
+        buf = io.BytesIO()
+        await call.bot.download(file_id, destination=buf)
+        raw = buf.getvalue()
+        url = f"https://api.github.com/repos/{repo}/contents/{path}"
+        st, data = await gh_api("GET", f"{url}?ref={branch}", token)
+        sha = data.get("sha") if (st == 200 and isinstance(data, dict)) else None
+        if st not in (200, 404):
+            await call.message.answer(f"❌ {gh_err_text(st, data)}", reply_markup=back)
+            return
+        payload = {
+            "message": f"Update {path} via bot",
+            "content": _b64.b64encode(raw).decode(),
+            "branch": branch,
+        }
+        if sha:
+            payload["sha"] = sha
+        st, data = await gh_api("PUT", url, token, payload)
+    except Exception as e:  # noqa: BLE001
+        await call.message.answer(f"❌ آپلود ناموفق بود: {err_text(e)}", reply_markup=back)
+        return
+    await state.clear()
+    if st in (200, 201):
+        commit = (data.get("commit") or {}) if isinstance(data, dict) else {}
+        link = commit.get("html_url") or ""
+        log_action(call.from_user.id, f"آپلود فایل به GitHub: {path}")
+        await call.message.answer(
+            f"✅ <b>{esc(path)}</b> روی GitHub کامیت شد."
+            + (f"\n🔗 {esc(link)}" if link else "")
+            + "\n\nاگر Railway به این ریپو وصل باشد، دیپلوی جدید تا چند دقیقه شروع می‌شود.",
+            reply_markup=back,
+        )
+    else:
+        await call.message.answer(f"❌ {gh_err_text(st, data)}", reply_markup=back)
+
 
 
 # ---------------------------------------------------------------------------
@@ -9398,22 +14453,11 @@ async def job_report(bot):
 async def job_backup(bot):
     if not get_bool("backup_on"):
         return
-    data = await asyncio.to_thread(build_backup_bytes)
-    caption = f"🧰 بکاپ شبانه خودکار - {get_current_jalali()}"
+    data, counts = await asyncio.to_thread(build_backup_full, False)
+    caption = _backup_caption("🧰 بکاپ شبانه خودکار", counts, data)
     await send_backup(bot, ADMIN_ID, caption, data)
-    chan = get_setting("backup_channel").strip()
-    if chan:
-        try:
-            await send_backup(bot, chat_ref(chan), caption, data)
-        except Exception as e:  # noqa: BLE001
-            logging.warning("backup to channel failed: %s", e)
-            try:
-                await bot.send_message(
-                    chat_id=ADMIN_ID,
-                    text=f"⚠️ ارسال بکاپ به کانال ناموفق بود: {err_text(e)}\nمطمئن شوید ربات در کانال «ادمین» است.",
-                )
-            except Exception:  # noqa: BLE001
-                pass
+    await _send_to_channels(bot, data, caption, "nt")
+    await _backup_after_success(bot, counts, data)
 
 
 # ---------------------------------------------------------------------------
@@ -9454,8 +14498,8 @@ async def broadcast_text(bot, text_):
     for uid in ids:
         try:
             await send_message_retry(bot, uid, text_)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as _err:  # noqa: BLE001
+            logging.warning("silenced error in broadcast_text (line 10056): %s", _err)
         await asyncio.sleep(0.05)
 
 
@@ -9537,8 +14581,105 @@ def channel_post_text():
         out += f"\n📂 <b>{esc((emoji + ' ' + label).strip())}:</b>\n"
         for name, price in plans:
             out += price_line(name, price, price_with_percent(price, min(general if dsc_applies("gen", "new", key) else 0, discount_cap())))
-    out += f"\n🤖 برای خرید: @{BOT_USERNAME}"
+    if not footer_on():
+        out += f"\n🤖 برای خرید: @{BOT_USERNAME}"
     return out
+
+
+FOOTER_DEFAULT_LABELS = {
+    "bot": "🤖 ربات خرید:",
+    "support": "🎧 ایدی پشتیبانی:",
+    "channel": "📢 کانال ما:",
+}
+DEFAULTS.update(
+    {
+        "footer_on": "1",
+        "footer_bot_on": "1", "footer_bot_label": FOOTER_DEFAULT_LABELS["bot"], "footer_bot_id": "",
+        "footer_support_on": "1", "footer_support_label": FOOTER_DEFAULT_LABELS["support"], "footer_support_id": "",
+        "footer_channel_on": "1", "footer_channel_label": FOOTER_DEFAULT_LABELS["channel"], "footer_channel_id": "",
+        "footer_extra": "",
+    }
+)
+SETTINGS.update(
+    {
+        "footer_on": dict(page="chpost", type="toggle", label="فوتر زیر پست‌ها (به‌جای دکمهٔ شیشه‌ای)"),
+        "footer_bot_on": dict(page="chpost", type="toggle", label="خط ربات در فوتر"),
+        "footer_bot_label": dict(page="chpost", type="text", label="عنوان خط ربات"),
+        "footer_bot_id": dict(page="chpost", type="text", label="آیدی ربات (خالی/- = خودکار)"),
+        "footer_support_on": dict(page="chpost", type="toggle", label="خط پشتیبان در فوتر"),
+        "footer_support_label": dict(page="chpost", type="text", label="عنوان خط پشتیبان"),
+        "footer_support_id": dict(page="chpost", type="text", label="آیدی پشتیبان (خالی/- = خودکار)"),
+        "footer_channel_on": dict(page="chpost", type="toggle", label="خط کانال در فوتر"),
+        "footer_channel_label": dict(page="chpost", type="text", label="عنوان خط کانال"),
+        "footer_channel_id": dict(page="chpost", type="text", label="آیدی کانال (خالی/- = خودکار)"),
+        "footer_extra": dict(page="chpost", type="text", label="خط‌های اضافه فوتر (هر خط جدا، - = حذف)"),
+    }
+)
+SETTING_DEPENDS.update({k: "social_total_on" for k in ("social_users_add", "social_sales_add", "social_cust_add")})
+SETTING_DEPENDS.update({k: "footer_on" for k in (
+    "footer_bot_on", "footer_bot_label", "footer_bot_id",
+    "footer_support_on", "footer_support_label", "footer_support_id",
+    "footer_channel_on", "footer_channel_label", "footer_channel_id",
+    "footer_extra",
+)})
+
+
+def footer_on():
+    return get_bool("footer_on")
+
+
+def _tg_username(value):
+    """از @id یا لینک t.me/id فقط یوزرنیم تمیز را برمی‌گرداند؛ در غیر این صورت None."""
+    v = (value or "").strip()
+    if not v:
+        return None
+    m = re.search(r"(?:https?://)?t\.me/([A-Za-z][A-Za-z0-9_]{3,})", v)
+    if m:
+        return m.group(1)
+    m = re.search(r"@([A-Za-z][A-Za-z0-9_]{3,})", v)
+    if m:
+        return m.group(1)
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,}", v):
+        return v
+    return None
+
+
+def channel_footer():
+    """فوتر زیر پست‌های کانال؛ هر خط قابل روشن/خاموش، تغییر عنوان و آیدی دستی است."""
+    if not footer_on():
+        return ""
+
+    def label_of(name):
+        return (get_setting(f"footer_{name}_label") or "").strip() or FOOTER_DEFAULT_LABELS[name]
+
+    lines = []
+    if get_bool("footer_bot_on"):
+        uname = _tg_username(get_setting("footer_bot_id")) or BOT_USERNAME
+        if uname:
+            # لینک با پارامتر src_chpost: ظاهرش مثل منشن است ولی ردیابی منبع حفظ می‌شود
+            lines.append(f'{esc(label_of("bot"))} <a href="https://t.me/{uname}?start=src_chpost">@{uname}</a>')
+    if get_bool("footer_support_on"):
+        uname = _tg_username(get_setting("footer_support_id")) or _tg_username(get_setting("support_info"))
+        if uname:
+            lines.append(f'{esc(label_of("support"))} @{uname}')
+    if get_bool("footer_channel_on"):
+        uname = (
+            _tg_username(get_setting("footer_channel_id"))
+            or _tg_username(get_setting("channel_link"))
+            or _tg_username(get_setting("post_channel"))
+        )
+        if uname:
+            lines.append(f'{esc(label_of("channel"))} @{uname}')
+    extra = (get_setting("footer_extra") or "").strip()
+    for ln in extra.splitlines():
+        if ln.strip():
+            lines.append(esc(ln.strip()))
+    return ("\n\n" + "\n".join(lines)) if lines else ""
+
+
+def channel_markup(fallback=None):
+    """با فوتر فعال دکمهٔ شیشه‌ای حذف می‌شود."""
+    return None if footer_on() else fallback
 
 
 def channel_chat_id():
@@ -9554,14 +14695,14 @@ def channel_chat_id():
 
 
 async def post_to_channel(bot):
-    markup = InlineKeyboardMarkup(
+    markup = channel_markup(InlineKeyboardMarkup(
         inline_keyboard=[[InlineKeyboardButton(text="🛒 شروع خرید", url=f"https://t.me/{BOT_USERNAME}")]]
-    )
+    ))
     chat_id = channel_chat_id()
-    text_ = channel_post_text()
+    text_ = channel_post_text() + channel_footer()
     photo = get_setting("post_photo").strip()
     if not photo:
-        await bot.send_message(chat_id=chat_id, text=text_, reply_markup=markup)
+        await bot.send_message(chat_id=chat_id, text=text_, reply_markup=markup, disable_web_page_preview=True)
         return
     # کپشن تلگرام حداکثر ۱۰۲۴ کاراکتر است؛ اگر لیست بلندتر بود عکس با عنوان و لیست در پیام بعدی می‌آید
     if len(text_) <= 1024:
@@ -9569,7 +14710,7 @@ async def post_to_channel(bot):
     else:
         title = get_setting("post_title").strip() or "📊 لیست تعرفه Swan VPN"
         await bot.send_photo(chat_id=chat_id, photo=photo, caption=f"<b>{esc(title)}</b>")
-        await bot.send_message(chat_id=chat_id, text=text_, reply_markup=markup)
+        await bot.send_message(chat_id=chat_id, text=text_, reply_markup=markup, disable_web_page_preview=True)
 
 
 async def job_channel_posts(bot):
@@ -9592,8 +14733,8 @@ async def job_channel_posts(bot):
                         text=f"❌ پست خودکار کانال ناموفق بود: {err_text(e)}\n"
                         "مطمئن شوید ربات در کانال ادمین است و اجازه ارسال پیام دارد.",
                     )
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as e:  # noqa: BLE001
+                    logging.warning("autopost-failure alert to admin failed: %s", e)
 
 
 # ---------------------------------------------------------------------------
@@ -9747,6 +14888,36 @@ def parse_userinfo(raw):
     return vals
 
 
+def _hold_until():
+    """تا این تاریخ، تمدید یا تاریخ دستی ثبت‌شده در دیتابیس با تاریخ قدیمی‌تر پنل بازنویسی نمی‌شود."""
+    days = max(1, get_int("expiry_hold_days") or 7)
+    return (today_iran() + timedelta(days=days)).isoformat()
+
+
+def _ip_is_public(ip_text):
+    try:
+        return ipaddress.ip_address(str(ip_text).split("%")[0]).is_global
+    except ValueError:
+        return False
+
+
+class _PublicOnlyResolver(AbstractResolver):
+    """DNS را همان لحظهٔ اتصال بررسی می‌کند (جلوگیری از DNS rebinding بین «بررسی» و «اتصال»)."""
+
+    def __init__(self):
+        self._inner = DefaultResolver()
+
+    async def resolve(self, host, port=0, family=socket.AF_INET):
+        infos = await self._inner.resolve(host, port, family)
+        ok = [i for i in infos if _ip_is_public(i.get("host", ""))]
+        if not ok:
+            raise OSError("blocked: non-public address")
+        return ok
+
+    async def close(self):
+        await self._inner.close()
+
+
 async def _url_is_public(url):
     """فقط آدرس‌های http(s) که به IP عمومی می‌رسند مجازند (جلوگیری از SSRF به شبکه داخلی/متادیتای کلود)."""
     try:
@@ -9795,7 +14966,9 @@ async def fetch_usage(url, force=False, timeout=12):
         return hit[1]
     res = {"ok": False, "error": "", "has_info": False, "used": 0, "total": 0, "expire": 0}
     try:
-        async with ClientSession(timeout=ClientTimeout(total=timeout)) as session:
+        async with ClientSession(
+            timeout=ClientTimeout(total=timeout), connector=TCPConnector(resolver=_PublicOnlyResolver())
+        ) as session:
             current = url
             for _hop in range(4):  # ریدایرکت‌ها دستی دنبال می‌شوند تا هر مقصد بررسی شود
                 if not await _url_is_public(current):
@@ -9835,6 +15008,18 @@ def usage_is_finished(u):
     return bool(u and u.get("ok") and u.get("has_info") and u.get("total", 0) > 0 and u["used"] >= u["total"])
 
 
+def color_bar(pct, mode="used", width=10):
+    """نوار رنگی با تم انتخابی کاربر. mode=used: پرشدن = مصرف؛ mode=left: پرشدن = باقی‌مانده."""
+    pct = max(0, min(100, int(pct)))
+    filled = 0 if pct <= 0 else max(1, round(width * pct / 100))
+    th = BAR_THEMES.get(_BAR_THEME.get(), BAR_THEMES["sq"])
+    if mode == "used":
+        key = "bad" if pct >= 90 else ("mid" if pct >= 70 else "ok")
+    else:
+        key = "bad" if pct <= 10 else ("mid" if pct <= 30 else "ok")
+    return th[key] * filled + th["empty"] * (width - filled)
+
+
 def usage_lines(u):
     if not u or not u.get("ok") or not u.get("has_info"):
         return ""
@@ -9843,7 +15028,8 @@ def usage_lines(u):
         return f"📊 مصرف: {fmt_bytes(used)} (حجم نامحدود ♾)\n"
     pct = min(100, int(used * 100 / total))
     filled = round(pct / 10)
-    out = f"📊 مصرف: {fmt_bytes(used)} از {fmt_bytes(total)} ({pct}٪)\n{'▰' * filled}{'▱' * (10 - filled)}\n"
+    bar = color_bar(pct, "used") if get_bool("bars_on") else f"{'▰' * filled}{'▱' * (10 - filled)}"
+    out = f"📊 مصرف حجم: {fmt_bytes(used)} از {fmt_bytes(total)} ({pct}٪)\n{bar}\n"
     if used >= total:
         out += "🔴 حجمت تموم شده؛ برای ادامه تمدید کن.\n"
     else:
@@ -10314,8 +15500,8 @@ def _cfg_report_block(title, cid, sid, uid, u=None, url=None):
                 plan = f"{svc.category or ''} {svc.name or ''}".strip()
             if usr is not None:
                 user_txt = f"{esc(user_display(usr))} (<code>{uid}</code>)"
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as e:  # noqa: BLE001
+        logging.warning("order text build failed: %s", e)
     lines.append(f"👤 کاربر: {user_txt}")
     lines.append(f"📦 سرویس: {esc(name or plan or '-')} (#{cid})")
     if plan and plan != name:
@@ -10338,6 +15524,114 @@ def _cfg_report_block(title, cid, sid, uid, u=None, url=None):
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# پیام دوستانه به کاربری که یک روز (یا بیشتر) از ساب‌لینکش مصرفی نداشته
+# ساب‌لینک «آخرین ساعت اتصال» نمی‌دهد؛ پس تغییر عدد مصرف (آپلود+دانلود) را زیر نظر می‌گیریم.
+# ---------------------------------------------------------------------------
+IDLE_MIN_BYTES = 200 * 1024  # ترافیک پس‌زمینه‌ی خیلی کم «استفاده» حساب نمی‌شود
+
+
+async def idle_check(bot, cid, uid, name, u):
+    used = int(u.get("used", 0))
+    now = time.time()
+    key = f"idle_{cid}"
+    try:
+        d = json.loads(get_setting(key) or "{}")
+    except ValueError:
+        d = {}
+    if "u" not in d:  # اولین بار می‌بینیمش؛ از همین لحظه شروع به شمارش می‌کنیم
+        set_setting(key, json.dumps({"u": used, "t": now, "n": 0}))
+        return
+    if used < int(d["u"]) or used - int(d["u"]) >= IDLE_MIN_BYTES:  # مصرف داشته (یا حجمش ریست/تمدید شده)
+        set_setting(key, json.dumps({"u": used, "t": now, "n": 0}))
+        return
+    if d.get("n"):  # قبلاً پیام دادیم؛ تا دوباره مصرف نکرده تکرار نمی‌کنیم
+        return
+    if now - float(d.get("t", now)) < max(6, get_int("idle_hours") or 24) * 3600:
+        return
+    if usage_is_finished(u) or (u.get("expire") and u["expire"] < now):
+        return  # حجم یا زمانش تموم شده؛ پیام‌های تمدید خودش هست
+    if not (9 <= now_iran().hour < 22):  # شب‌ها مزاحم نشویم؛ نوبت بعدی دوباره چک می‌شود
+        return
+    ref = today_iran().isoformat()
+    with SessionLocal() as s:
+        usr = s.get(User, uid)
+        cfg = s.get(UserConfig, cid)
+        if usr is None or usr.blocked or cfg is None:
+            return
+        if cfg.expires_at and cfg.expires_at < ref:
+            return
+        if glog_has(s, uid, "idle", ref):  # حداکثر یک پیام در روز برای هر کاربر
+            return
+        glog_add(s, uid, "idle", ref)
+        s.commit()
+        fname = (usr.first_name or "").strip()
+    hello = f"سلام {esc(fname)} جان 👋" if fname else "سلام رفیق 👋"
+    text_ = (
+        f"{hello}\n\n"
+        f"یه مدتیه از سرویس «{esc(name or '')}» استفاده‌ای ندیدم، گفتم یه سر بزنم ببینم "
+        "همه‌چی اوکیه یا یه مشکلی پیش اومده؟ 🤔\n\n"
+        "اگه وصل نمی‌شه یا کنده، بگو تا با هم درستش کنیم. اگه هم فقط سرت شلوغ بوده، هیچ نگرانی نیست 😊"
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="✅ نه، همه‌چی اوکیه", callback_data=f"idle_ok_{cid}"),
+        InlineKeyboardButton(text="🛟 یه مشکلی دارم", callback_data=f"idle_help_{cid}"),
+    ]])
+    if await gsend(bot, uid, text_, kb):
+        d["n"] = 1
+        set_setting(key, json.dumps(d))
+    await asyncio.sleep(0.05)
+
+
+@dp.callback_query(F.data.startswith("idle_ok_"))
+async def idle_ok_cb(call: types.CallbackQuery):
+    try:
+        await call.message.edit_text("خیالم راحت شد 😊 هر وقت چیزی لازم داشتی، من همین‌جام 💙")
+    except Exception:  # noqa: BLE001
+        pass
+    await call.answer()
+
+
+@dp.callback_query(F.data.startswith("idle_help_"))
+async def idle_help_cb(call: types.CallbackQuery):
+    text_ = (
+        "ای وای، ببخشید که اذیت شدی 😕 اول این چندتا کار سریع رو امتحان کن:\n\n"
+        "1️⃣ توی برنامه، ساب‌لینک رو <b>آپدیت</b> کن\n"
+        "2️⃣ برنامه رو کامل ببند و دوباره باز کن (یا یه بار حالت پرواز بزن)\n"
+        "3️⃣ یه کانفیگ دیگه از لیست رو امتحان کن\n\n"
+        "اگه باز درست نشد، پشتیبانی همین‌جاست و حتماً کمکت می‌کنه 👇"
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🎧 صحبت با پشتیبانی", callback_data="support_menu")],
+        [InlineKeyboardButton(text="📦 سرویس‌های من", callback_data="my_services_callback")],
+    ])
+    try:
+        await call.message.edit_text(text_, reply_markup=kb)
+    except Exception:  # noqa: BLE001
+        pass
+    await call.answer()
+    # خبر به ادمین: کاربر گفته مشکل دارم
+    try:
+        cid = int(call.data.rsplit("_", 1)[1])
+        uid = call.from_user.id
+        with SessionLocal() as s:
+            cfg = s.get(UserConfig, cid)
+            usr = s.get(User, uid)
+            cname = (cfg.config_name if cfg else "") or ""
+            uname = f"@{usr.username}" if usr is not None and usr.username else ""
+            fname = (usr.first_name if usr is not None else "") or ""
+        await notify_staff(
+            call.bot,
+            "🛟 <b>کاربر بعد از پیام «همه‌چی اوکیه؟» گفت مشکل دارم</b>\n"
+            f"👤 {esc(fname)} {esc(uname)} (<code>{uid}</code>)\n"
+            f"📦 سرویس: {esc(cname)}\n"
+            "ممکنه به‌زودی تیکت بزنه؛ اگه خواستی خودت پیش‌دستی کن.",
+            broken_markup(cid, uid),
+        )
+    except Exception as e:  # noqa: BLE001
+        logging.info("idle help staff notice failed: %s", e)
+
+
 async def job_usage_alerts(bot):
     """هر ۳۰ دقیقه مصرف همه‌ی ساب‌لینک‌ها را می‌خواند؛ هشدار بدون تکرار برای کاربر و گزارش برای ادمین."""
     global _usage_job_running
@@ -10354,14 +15648,23 @@ async def job_usage_alerts(bot):
         with SessionLocal() as s:
             rows = [
                 (c.id, c.user_id, c.config_name, c.config_details, c.service_id)
-                for c in s.query(UserConfig).all()
+                for c in s.query(UserConfig).order_by(UserConfig.id).all()
             ]
         targets = []
         for cid, uid, name, details, sid in rows:
             url = find_sub_url(details)
             if url:
                 targets.append((cid, uid, name, sid, url))
-        targets = targets[:400]
+        # #52: بیش از ۴۰۰ سرویس → به‌صورت چرخشی (از آخرین آیدی بررسی‌شده ادامه می‌دهد)
+        if len(targets) > 400:
+            try:
+                _cur = int(get_setting("usage_cursor") or 0)
+            except ValueError:
+                _cur = 0
+            _after = [t_ for t_ in targets if t_[0] > _cur]
+            _batch = (_after + [t_ for t_ in targets if t_[0] <= _cur])[:400]
+            set_setting("usage_cursor", str(_batch[-1][0] if _after and len(_after) >= 400 else 0))
+            targets = _batch
         if not targets:
             return
         sem = asyncio.Semaphore(5)
@@ -10371,6 +15674,7 @@ async def job_usage_alerts(bot):
                 return t, await fetch_usage(t[4], force=True)
 
         results = await asyncio.gather(*(one(t) for t in targets))
+        _usage_snap_save(results)
         warn_pct = get_int("usage_warn_percent") or 80
         alerts_on = get_bool("usage_alerts_on")
         report_on = get_bool("usage_admin_report_on")
@@ -10397,6 +15701,12 @@ async def job_usage_alerts(bot):
                     set_setting(f"ufail_{cid}", "0")
                 if sync_on and u["has_info"]:
                     sync_real_expiry(cid, u)
+                usage_hist_record(cid, u)
+                if get_bool("idle_on") and u["has_info"]:
+                    try:
+                        await idle_check(bot, cid, uid, name, u)
+                    except Exception as e:  # noqa: BLE001
+                        logging.info("idle check failed for cfg %s: %s", cid, e)
                 if u["has_info"] and u["total"] > 0:
                     set_setting(f"utotal_{cid}", str(int(u["total"])))
                 if u["has_info"] and u["total"] > 0:
@@ -10422,9 +15732,20 @@ async def job_usage_alerts(bot):
                         f"⚠️ {pct_i}٪ حجم سرویس «{esc(name or '')}» مصرف شده "
                         f"({fmt_bytes(u['total'] - u['used'])} باقی مونده). قبل از تموم شدن تمدیدش کن 👇"
                     )
+                if "f" in new and sid and get_bool("rebuy_disc_on"):
+                    try:
+                        _cb_code = await asyncio.to_thread(make_comeback_code, uid)
+                        msg += (
+                            f"\n\n🎁 یه کد {get_int('rebuy_disc_percent') or 10}٪ تخفیف مخصوص تمدید دوباره داری: "
+                            f"<code>{_cb_code}</code> (تا {max(1, get_int('rebuy_disc_days') or 2)} روز اعتبار داره)"
+                        )
+                    except Exception as e:  # noqa: BLE001
+                        logging.warning("comeback code failed: %s", e)
                 rows_kb = []
                 if sid:
-                    rows_kb.append([InlineKeyboardButton(text="🔄 تمدید سرویس", callback_data=f"renew_{cid}")])
+                    rows_kb.append([sbtn("🔄 تمدید سرویس", "success", callback_data=f"renew_{cid}")])
+                    if "f" in new and get_bool("rebuy_disc_on"):
+                        rows_kb.append([InlineKeyboardButton(text="➕ همین پلن رو دوباره بگیر", callback_data=f"rebuy_{cid}")])
                 rows_kb.append([InlineKeyboardButton(text="📦 سرویس‌های من", callback_data="my_services_callback")])
                 try:
                     await bot.send_message(chat_id=uid, text=msg, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows_kb))
@@ -10476,6 +15797,9 @@ async def _finish_config_delivery(bot, chat_id, admin_id, state, config_text, no
     service_id = data.get("service_id")
     start_date = today_iran()
     config_text, user_desc, admin_desc = split_config_text(config_text)  # توضیح ادمین به کاربر نمی‌رسد
+    if data.get("qty_extra"):  # کانفیگ‌های دوم به بعد در سفارش چندتایی
+        await _deliver_extra_config(bot, chat_id, admin_id, state, data, config_text, user_desc, admin_desc, note)
+        return
 
     with SessionLocal() as s:
         r = s.get(Request, req_id, with_for_update=True) if req_id else None
@@ -10496,10 +15820,11 @@ async def _finish_config_delivery(bot, chat_id, admin_id, state, config_text, no
         s.add(new_cfg)
         s.flush()
         new_cfg_id = new_cfg.id
-        monthly_notif, reward = (None, None) if is_trial else register_purchase(s, target_user_id, r.price or 0)
+        monthly_notif, reward = (None, None) if is_trial else register_purchase(s, target_user_id, r.price or 0, bool(r.paid_wallet))
         s.commit()
     try:
         set_setting(f"cbuy_{new_cfg_id}", get_current_jalali())
+        set_setting(f"cdays_{new_cfg_id}", str(days))
         if admin_desc:
             set_setting(f"cdesc_{new_cfg_id}", admin_desc)
         if user_desc:
@@ -10507,11 +15832,19 @@ async def _finish_config_delivery(bot, chat_id, admin_id, state, config_text, no
     except Exception as e:  # noqa: BLE001
         logging.warning("save purchase date failed: %s", e)
 
-    await state.clear()
+    qty_left = int(data.get("qty_left") or 0)
+    qty_total = int(data.get("qty_total") or 1)
+    if qty_left > 0:
+        await state.update_data(qty_extra=True, qty_left=qty_left, pending_cfg=None)
+        await state.set_state(PaymentState.waiting_for_admin_config)
+    else:
+        await state.clear()
     log_action(admin_id, f"ارسال کانفیگ برای درخواست #{req_id}")
+    spawn(live_finish(bot, req_id, True))
     await bot.send_message(
         chat_id=chat_id,
-        text=f"✅ کانفیگ با موفقیت برای کاربر {target_user_id} ارسال و ثبت شد.{note}"
+        text=f"✅ کانفیگ{f' ۱ از {qty_total}' if qty_total > 1 else ''} با موفقیت برای کاربر {target_user_id} ارسال و ثبت شد.{note}"
+        + (f"\n⬇️ کانفیگ بعدی (۲ از {qty_total}) را بفرستید." if qty_left > 0 else "")
         + ("\n💬 توضیح کاربر زیر ساب‌لینک برای کاربر ارسال شد." if user_desc else "")
         + ("\n📝 توضیح ادمین فقط در مشخصات سرویس (مدیریت کاربران) ذخیره شد و برای کاربر ارسال نشد." if admin_desc else ""),
         reply_markup=get_admin_main_keyboard(admin_id),
@@ -10522,9 +15855,10 @@ async def _finish_config_delivery(bot, chat_id, admin_id, state, config_text, no
         config_html = f"<code>{esc(config_text)}</code>"
         if user_desc:
             config_html += f"\n{esc(user_desc)}"  # توضیح کاربر، زیر ساب‌لینک
-        template = (get_setting("t_config_ready") or "").strip() or DEFAULTS["t_config_ready"]
+        _tk = "t_wg_ready" if data.get("wg") else "t_config_ready"
+        template = (get_setting(_tk) or "").strip() or DEFAULTS[_tk]
         notify = fill_text(
-            "t_config_ready", plan=esc(plan_name or ""), start=jalali_from_iso(start_date.isoformat()),
+            _tk, plan=esc(plan_name or ""), start=jalali_from_iso(start_date.isoformat()),
             end=jalali_from_iso(end_date.isoformat()), days=days, config=config_html,
         )
         if "{config}" not in template:
@@ -10555,12 +15889,15 @@ async def _finish_config_delivery(bot, chat_id, admin_id, state, config_text, no
                 qr_png = make_qr_png(m_.group(0))
         qr_hint = "\n📷 QR بالا را هم می‌توانید اسکن کنید."
         check_on = (not is_trial) and get_bool("connect_check_on")
-        inv_line = invoice_line(req_id, target_user_id) if (not is_trial and get_bool("invoice_on")) else ""
+        inv_line = (
+            invoice_line(req_id, target_user_id, end=jalali_from_iso(end_date.isoformat()))
+            if (not is_trial and get_bool("invoice_on")) else ""
+        )
         ck_text = "🔌 خب، با آموزش وصل شدی؟" if check_on else ""
         b_ = InlineKeyboardButton
         ck_rows = (
-            [[b_(text="✅ وصل شدم", callback_data=f"{CB.CK_OK}{req_id}"),
-              b_(text="❌ وصل نشدم", callback_data=f"{CB.CK_NO}{req_id}")]]
+            [[sbtn("✅ وصل شدم", "success", callback_data=f"{CB.CK_OK}{req_id}"),
+              sbtn("❌ وصل نشدم", "danger", callback_data=f"{CB.CK_NO}{req_id}")]]
             if check_on else []
         )
 
@@ -10586,7 +15923,8 @@ async def _finish_config_delivery(bot, chat_id, admin_id, state, config_text, no
             ):
                 cap = _join(body, with_inv, True)
                 if _ap_plain_len(cap) <= 1020:
-                    await bot.send_photo(
+                    await send_with_fx(
+                        bot.send_photo,
                         chat_id=target_user_id, photo=BufferedInputFile(qr_png, filename="qr.png"),
                         caption=cap, reply_markup=_mk(base),
                     )
@@ -10594,14 +15932,34 @@ async def _finish_config_delivery(bot, chat_id, admin_id, state, config_text, no
                     inv_included = with_inv and bool(inv_line)
                     break
         if not sent_photo:
-            await bot.send_message(chat_id=target_user_id, text=_join(notify, True, False), reply_markup=_mk(dmarkup))
+            await send_with_fx(bot.send_message, chat_id=target_user_id, text=_join(notify, True, False), reply_markup=_mk(dmarkup))
             inv_included = bool(inv_line)
         post_merged, merged_check, merged_inv = True, check_on, inv_included
         await send_sticker(bot, target_user_id, "sticker_config")
         if qr_png and not sent_photo:
             await send_config_qr(bot, target_user_id, config_text)
     except Exception as e:  # noqa: BLE001
-        logging.error("Error notifying user about config delivery: %s", e)
+        logging.error("Error notifying user about config delivery: %s", e, exc_info=True)
+        # پیام غنی ارسال نشد؛ ساده‌ترین نسخه (فقط کانفیگ) را امتحان می‌کنیم و اگر باز هم نشد، به ادمین خبر می‌دهیم
+        try:
+            await bot.send_message(
+                chat_id=target_user_id,
+                text=f"🎉 سفارشت آماده شد!\n\n📦 {esc(plan_name or '')}\n"
+                     f"📅 تا {jalali_from_iso(end_date.isoformat())}\n\n<code>{esc(config_text)}</code>",
+            )
+            post_merged = True
+            await bot.send_message(chat_id=chat_id, text="⚠️ پیام اصلی ارسال نشد ولی نسخهٔ ساده (فقط کانفیگ) به کاربر رسید.")
+        except Exception as e2:  # noqa: BLE001
+            logging.error("Fallback config delivery failed: %s", e2, exc_info=True)
+            try:
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text=f"🚨 کانفیگ به کاربر {target_user_id} نرسید!\nخطا: {esc(str(e2))[:300]}\n"
+                         "ثبت سرویس انجام شده؛ کانفیگ را دستی برایش بفرست:\n"
+                         f"<code>{esc(config_text)}</code>",
+                )
+            except Exception as e:  # noqa: BLE001
+                logging.warning("config-delivery alert to admin failed: %s", e)
     await post_purchase_notifications(bot, target_user_id, monthly_notif, reward)
     if not is_trial:
         spawn(post_sale_feed(bot, plan_name, sale_req_type))
@@ -10617,6 +15975,208 @@ async def _finish_config_delivery(bot, chat_id, admin_id, state, config_text, no
                     logging.warning("invoice send failed: %s", e)
             if not merged_check:
                 await send_rating_request(bot, target_user_id, req_id)
+
+
+async def _deliver_extra_config(bot, chat_id, admin_id, state, data, config_text, user_desc, admin_desc, note=""):
+    """تحویل کانفیگ دوم به بعد در سفارش چندتایی (درخواست قبلاً تأیید و ثبت شده)."""
+    req_id = data.get("req_id")
+    uid = data.get("target_user_id")
+    plan_name = data.get("plan_name")
+    left = int(data.get("qty_left") or 0)
+    total = int(data.get("qty_total") or 1)
+    idx = total - left + 1
+    with SessionLocal() as s:
+        r = s.get(Request, req_id) if req_id else None
+        days = (r.custom_days if r else None) or 30
+        end_date = today_iran() + timedelta(days=days)
+        new_cfg = UserConfig(
+            user_id=uid, config_name=plan_name, config_details=config_text,
+            service_id=data.get("service_id"), expires_at=end_date.isoformat(), reminded=False,
+        )
+        s.add(new_cfg)
+        s.flush()
+        cid = new_cfg.id
+        s.commit()
+    try:
+        set_setting(f"cbuy_{cid}", get_current_jalali())
+        set_setting(f"cdays_{cid}", str(days))
+        if admin_desc:
+            set_setting(f"cdesc_{cid}", admin_desc)
+        if user_desc:
+            set_setting(f"cudesc_{cid}", user_desc)
+    except Exception as e:  # noqa: BLE001
+        logging.warning("save purchase date failed: %s", e)
+    left -= 1
+    if left > 0:
+        await state.update_data(qty_left=left, pending_cfg=None)
+    else:
+        await state.clear()
+    body = f"<code>{esc(config_text)}</code>" + (f"\n{esc(user_desc)}" if user_desc else "")
+    try:
+        await bot.send_message(
+            chat_id=uid,
+            text=f"🎉 سرویس {idx} از {total}\n\n📦 {esc(plan_name or '')}\n"
+                 f"📅 تا {jalali_from_iso(end_date.isoformat())} ({days} روزه)\n\n{body}",
+        )
+        if get_bool("qr_on"):
+            await send_config_qr(bot, uid, config_text)
+    except Exception as e:  # noqa: BLE001
+        logging.error("extra config delivery failed: %s", e)
+        await bot.send_message(chat_id=chat_id, text=f"🚨 کانفیگ {idx} به کاربر {uid} نرسید؛ دستی بفرست:\n<code>{esc(config_text)}</code>")
+    log_action(admin_id, f"ارسال کانفیگ {idx} از {total} برای درخواست #{req_id}")
+    await bot.send_message(
+        chat_id=chat_id,
+        text=f"✅ کانفیگ {idx} از {total} ارسال شد.{note}"
+        + (f"\n⬇️ کانفیگ بعدی ({idx + 1} از {total}) را بفرستید." if left > 0 else "\n🏁 همهٔ کانفیگ‌ها ارسال شد."),
+        reply_markup=get_admin_main_keyboard(admin_id) if left <= 0 else None,
+    )
+
+
+WG_MAX_FILES = 5
+
+
+def is_wg_service(sid):
+    if not sid:
+        return False
+    try:
+        with SessionLocal() as s:
+            svc = s.get(Service, sid)
+            return bool(svc and svc.category == WG_CATEGORY_KEY)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _wg_admin_markup(n):
+    b = InlineKeyboardButton
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [b(text=f"📤 ارسال به کاربر ({n} فایل)", callback_data="wg_send")],
+        [b(text="🗑 پاک کردن فایل‌ها", callback_data="wg_clear")],
+    ])
+
+
+def _wg_guide_markup(back_cb=None):
+    b = InlineKeyboardButton
+    rows = [
+        [b(text="🤖 اندروید", callback_data="wgg_android"), b(text="🍏 آیفون", callback_data="wgg_ios")],
+        [b(text="🪟 ویندوز", callback_data="wgg_windows"), b(text="🖥 مک", callback_data="wgg_mac")],
+    ]
+    if back_cb:
+        rows.append([b(text="🔙 بازگشت", callback_data=back_cb)])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def _wg_send_files(bot, chat_id, files):
+    """files: [[file_id, name], ...] — آلبوم؛ اگر نشد یکی‌یکی."""
+    ids = [f[0] for f in files]
+    try:
+        if len(ids) >= 2:
+            await bot.send_media_group(chat_id, [types.InputMediaDocument(media=i) for i in ids])
+        else:
+            await bot.send_document(chat_id, ids[0])
+        return
+    except Exception as e:  # noqa: BLE001
+        logging.warning("wg media group failed: %s", e)
+    for i in ids:
+        await bot.send_document(chat_id, i)
+
+
+@dp.message(PaymentState.waiting_for_admin_config, Staff(), F.document)
+async def wg_collect_file(message: types.Message, state: FSMContext):
+    data = await state.get_data()
+    if not data.get("wg"):
+        await message.answer("این سفارش وایرگارد نیست؛ کانفیگ را به صورت متن بفرستید.")
+        return
+    files = list(data.get("wg_files") or [])
+    if len(files) >= WG_MAX_FILES:
+        await message.answer(f"⚠️ حداکثر {WG_MAX_FILES} فایل مجاز است.", reply_markup=_wg_admin_markup(len(files)))
+        return
+    files.append([message.document.file_id, message.document.file_name or "wireguard.conf"])
+    await state.update_data(wg_files=files)
+    await message.answer(f"📁 فایل {len(files)} از حداکثر {WG_MAX_FILES} دریافت شد: {esc(files[-1][1])}\nفایل دیگری بفرستید یا ارسال کنید.",
+                         reply_markup=_wg_admin_markup(len(files)))
+
+
+@dp.callback_query(PaymentState.waiting_for_admin_config, F.data == "wg_clear", Staff())
+async def wg_clear(call: types.CallbackQuery, state: FSMContext):
+    await state.update_data(wg_files=[])
+    await call.answer("فایل‌ها پاک شد.")
+    await call.message.answer("🗑 فایل‌ها پاک شد؛ دوباره بفرستید.")
+
+
+@dp.callback_query(PaymentState.waiting_for_admin_config, F.data == "wg_send", Staff())
+async def wg_send(call: types.CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    files = list(data.get("wg_files") or [])
+    uid = data.get("target_user_id")
+    if not data.get("wg") or not files:
+        await call.answer("اول حداقل یک فایل بفرستید.", show_alert=True)
+        return
+    await call.answer()
+    plan_name = data.get("plan_name")
+    await _finish_config_delivery(call.bot, call.message.chat.id, call.from_user.id, state, f"WireGuard ({len(files)} فایل)")
+    # سرویس تازه ثبت‌شده کاربر
+    cfg_id = None
+    with SessionLocal() as s:
+        c = (s.query(UserConfig).filter(UserConfig.user_id == uid, UserConfig.config_name == plan_name)
+             .order_by(UserConfig.id.desc()).first())
+        if c:
+            cfg_id = c.id
+    if cfg_id:
+        try:
+            set_setting(f"wgf_{cfg_id}", json.dumps(files))
+        except Exception as e:  # noqa: BLE001
+            logging.warning("save wg files failed: %s", e)
+    try:
+        await _wg_send_files(call.bot, uid, files)
+        await call.bot.send_message(uid, "📖 آموزش وارد کردن فایل‌ها در برنامه WireGuard — دستگاهت رو انتخاب کن 👇",
+                                    reply_markup=_wg_guide_markup())
+    except Exception as e:  # noqa: BLE001
+        logging.error("wg send to user failed: %s", e)
+        await call.message.answer(f"⚠️ ارسال فایل‌ها به کاربر ناموفق بود: {e}")
+    try:
+        if (await state.get_state()) is not None:
+            await state.update_data(wg_files=[])
+    except Exception:  # noqa: BLE001
+        pass
+
+
+@dp.callback_query(F.data.regexp(r"^wgf_\d+$"))
+async def wg_resend(call: types.CallbackQuery):
+    cid = int(call.data.split("_")[1])
+    with SessionLocal() as s:
+        cfg = s.get(UserConfig, cid)
+        ok = bool(cfg and cfg.user_id == call.from_user.id)
+    raw = get_setting(f"wgf_{cid}") if ok else ""
+    if not ok or not raw:
+        await call.answer("فایلی یافت نشد.", show_alert=True)
+        return
+    try:
+        files = json.loads(raw)
+    except Exception:  # noqa: BLE001
+        files = []
+    if not files:
+        await call.answer("فایلی یافت نشد.", show_alert=True)
+        return
+    await call.answer("📁 در حال ارسال فایل‌ها...")
+    await _wg_send_files(call.bot, call.from_user.id, files)
+    await call.bot.send_message(call.from_user.id, "📖 آموزش وارد کردن فایل‌ها — دستگاهت رو انتخاب کن 👇", reply_markup=_wg_guide_markup())
+
+
+@dp.callback_query(F.data.regexp(r"^wgg_(android|ios|windows|mac)$"))
+async def wg_guide(call: types.CallbackQuery):
+    dev = call.data.split("_")[1]
+    key = f"guide_wg_{dev}"
+    text_ = (get_setting(key) or "").strip() or DEFAULTS[key]
+    await call.answer()
+    b = InlineKeyboardButton
+    await call.message.answer(text_, reply_markup=InlineKeyboardMarkup(
+        inline_keyboard=[[b(text="🔙 انتخاب دستگاه دیگر", callback_data="wgg_menu")]]))
+
+
+@dp.callback_query(F.data == "wgg_menu")
+async def wg_guide_menu(call: types.CallbackQuery):
+    await call.answer()
+    await call.message.answer("📖 دستگاهت رو انتخاب کن 👇", reply_markup=_wg_guide_markup())
 
 
 @dp.message(PaymentState.waiting_for_admin_config, Staff())
@@ -10765,7 +16325,7 @@ PK_USAGE = {
     "2": ("🌐 متوسط — وب، اینستاگرام، یوتیوب", 40),
     "3": ("🎬 زیاد — فیلم، دانلود، آپدیت", 90),
 }
-PK_PURPOSE = {"t": "💬 بیشتر تلگرام و چت", "v": "🎬 فیلم و شبکه‌های اجتماعی", "g": "🎮 بازی آنلاین"}
+PK_PURPOSE = {"t": "💬 بیشتر تلگرام و چت", "v": "🎬 فیلم و شبکه‌های اجتماعی", "g": "🎮 بازی آنلاین", "w": "💼 کار و ریموت"}
 PK_PEOPLE = {"1": ("👤 فقط خودم", 1.0), "2": ("👥 ۲ نفر", 1.7), "3": ("👨‍👩‍👧 ۳ نفر یا بیشتر", 2.4)}
 
 
@@ -10830,7 +16390,7 @@ async def pk_q2(call: types.CallbackQuery):
     await edit_or_send(call, "🤔 <b>راهنمای انتخاب</b> | سوال ۲ از ۳\n\nبیشتر برای چی می‌خوایش؟", _pk_markup(rows))
 
 
-@dp.callback_query(F.data.regexp(r"^pk2_[123]_[tvg]$"))
+@dp.callback_query(F.data.regexp(r"^pk2_[123]_[tvgw]$"))
 async def pk_q3(call: types.CallbackQuery):
     await call.answer()
     _, u, p = call.data.split("_")
@@ -10839,7 +16399,7 @@ async def pk_q3(call: types.CallbackQuery):
     await edit_or_send(call, "🤔 <b>راهنمای انتخاب</b> | سوال ۳ از ۳\n\nچند نفر ازش استفاده می‌کنن؟", _pk_markup(rows))
 
 
-@dp.callback_query(F.data.regexp(r"^pk3_[123]_[tvg]_[123]$"))
+@dp.callback_query(F.data.regexp(r"^pk3_[123]_[tvgw]_[123]$"))
 async def pk_result(call: types.CallbackQuery):
     await call.answer()
     _, u, p, n = call.data.split("_")
@@ -11053,15 +16613,15 @@ async def _push_keyboard(bot, admin_chat):
     ok = 0
     for uid in ids:
         try:
-            await send_message_retry(bot, uid, "🔄 منوی پایین به‌روز شد 👇", reply_markup=build_reply_keyboard())
+            await send_message_retry(bot, uid, "🔄 منوی پایین به‌روز شد 👇", reply_markup=build_reply_keyboard(uid))
             ok += 1
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as _err:  # noqa: BLE001
+            logging.debug("silenced error in _push_keyboard (line 11718): %s", _err)
         await asyncio.sleep(0.05)
     try:
         await bot.send_message(chat_id=admin_chat, text=f"✅ کیبورد جدید برای {ok} نفر از {len(ids)} نفر ارسال شد.")
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as e:  # noqa: BLE001
+        logging.info("admin summary message failed: %s", e)
 
 
 @dp.callback_query(F.data == "kbpushgo", MainAdmin())
@@ -11150,12 +16710,23 @@ DEFAULTS.update(
         "comp_amount": "10000",
         # --- رشد و دعوت ---
         "ref_invitee_reward": "0",
+        "start_gift_amount": "0",
+        "start_gift_need_channel": "1",
+    "start_gift_daily_cap": "100",
+    "start_gift_alert_hour": "30",
+    "gift_expire_days": "0",
+    "gift_exp_cashback": "1",
+    "gift_exp_welcome": "1",
+    "gift_exp_other": "0",
+        "gift_remind_on": "1",
+        "gift_twostep_min": "5000000",
         "checkin_on": "0",
         "checkin_points": "1",
         "checkin_streak_bonus": "10",
         "transfer_on": "0",
         "transfer_min": "20000",
         "transfer_fee_percent": "0",
+        "transfer_require_purchase": "1",
         "toprefs_on": "0",
         "promo_toggle_on": "0",
         "anniv_on": "0",
@@ -11202,12 +16773,23 @@ SETTINGS.update(
         "comp_minutes": dict(page="grow_a", type="num", label="اگر تحویل بیش از این دقیقه طول کشید", min=10, max=1440),
         "comp_amount": dict(page="grow_a", type="num", label="مبلغ جبران (تومان)", min=0, max=1000000),
         "ref_invitee_reward": dict(page="grow_b", type="num", label="هدیهٔ دعوت‌شده بعد از اولین خرید (تومان؛ دعوت دوطرفه)", min=0, max=10000000),
+        "start_gift_amount": dict(page="grow_b", type="num", label="🎁 هدیهٔ شارژ کاربر جدید به محض استارت (تومان؛ ۰ = خاموش)", min=0, max=10000000),
+        "start_gift_daily_cap": dict(page="grow_b", type="num", label="🛡 سقف روزانهٔ هدیهٔ ثبت‌نام (نفر؛ ۰ = بدون سقف)", min=0, max=100000),
+        "start_gift_alert_hour": dict(page="grow_b", type="num", label="🚨 هشدار به ادمین اگر در ۱ ساعت بیش از این تعداد هدیهٔ ثبت‌نام داده شد (۰ = خاموش)", min=0, max=100000),
+        "gift_expire_days": dict(page="grow_b", type="num", label="⌛️ انقضای اعتبار رایگان بعد از چند روز (۰ = بدون انقضا؛ فقط اعتبارهای جدید)", min=0, max=365),
+        "gift_exp_cashback": dict(page="grow_b", type="toggle", label="⌛️ شامل انقضا: کش‌بک و تبدیل امتیاز باشگاه"),
+        "gift_exp_welcome": dict(page="grow_b", type="toggle", label="⌛️ شامل انقضا: هدیهٔ ثبت‌نام و هدیه‌های همگانی"),
+        "gift_exp_other": dict(page="grow_b", type="toggle", label="⌛️ شامل انقضا: بونوس شارژ، پاداش دعوت، قرعه‌کشی و کد هدیه"),
+        "start_gift_need_channel": dict(page="grow_b", type="toggle", label="🎁 هدیهٔ ثبت‌نام فقط بعد از عضویت در کانال (اگر کانال عضویت اجباری تنظیم شده)"),
+        "gift_remind_on": dict(page="grow_b", type="toggle", label="🎁 یادآوری هدیهٔ خرج‌نشده (۲۴ ساعت بعد، یک‌بار)"),
+        "gift_twostep_min": dict(page="grow_b", type="num", label="🔐 هدیهٔ همگانی با جمع کل بیش از این مبلغ، تأیید دومرحله‌ای بخواهد (۰ = خاموش)", min=0, max=1000000000),
         "checkin_on": dict(page="grow_b", type="toggle", label="چک‌این روزانه (امتیاز باشگاه)"),
         "checkin_points": dict(page="grow_b", type="num", label="امتیاز هر چک‌این", min=1, max=1000),
         "checkin_streak_bonus": dict(page="grow_b", type="num", label="امتیاز ویژه هر ۷ روز پشت‌سرهم", min=0, max=10000),
         "transfer_on": dict(page="grow_b", type="toggle", label="انتقال اعتبار بین کاربران (/transfer)"),
         "transfer_min": dict(page="grow_b", type="num", label="حداقل مبلغ انتقال (تومان)", min=1000, max=100000000),
         "transfer_fee_percent": dict(page="grow_b", type="num", label="کارمزد انتقال (٪)", min=0, max=20),
+        "transfer_require_purchase": dict(page="grow_b", type="toggle", label="انتقال فقط برای کاربرانی که حداقل یک خرید دارند"),
         "toprefs_on": dict(page="grow_b", type="toggle", label="جدول برترین دعوت‌کننده‌ها"),
         "promo_toggle_on": dict(page="grow_b", type="toggle", label="دکمهٔ قطع/وصل تبلیغات برای کاربر"),
         "anniv_on": dict(page="grow_b", type="toggle", label="هدیهٔ سالگرد عضویت"),
@@ -11271,6 +16853,7 @@ def mark_blocked(uid):
             u = s.get(User, uid)
             if u is not None and not u.blocked:
                 u.blocked = True
+                u.blocked_iso = iso_now_minute()
                 s.commit()
     except Exception as e:  # noqa: BLE001
         logging.warning("mark_blocked failed: %s", e)
@@ -11288,8 +16871,8 @@ async def gsend(bot, uid, text_, markup=None):
         try:
             await bot.send_message(chat_id=uid, text=text_, reply_markup=markup)
             return True
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as e:  # noqa: BLE001
+            logging.info("send to %s failed: %s", uid, e)
     except Exception as e:  # noqa: BLE001
         logging.info("gsend to %s failed: %s", uid, e)
     return False
@@ -11356,8 +16939,19 @@ def pick_card(user_id=None):
 # ---------------------------------------------------------------------------
 # ۲) پیامک بانکی (وب‌هوک)
 # ---------------------------------------------------------------------------
+_SMS_NOISE_RES = [
+    re.compile(r"(?:باقی\s*مانده|مانده|موجودی|balance|bal)\s*[:：]?\s*[\d,٬،]+", re.I),  # مانده حساب
+    re.compile(r"\d{2,4}[/\-.]\d{1,2}[/\-.]\d{1,4}"),  # تاریخ
+    re.compile(r"\d{1,2}:\d{2}(?::\d{2})?"),  # ساعت
+    re.compile(r"\b\d{4}[-\s]\d{4}[-\s]\d{4}[-\s]\d{4}\b"),  # شماره کارت کامل
+    re.compile(r"\*+\d+|\d+\*+"),  # ارقام ماسک‌شدهٔ کارت/حساب
+]
+
+
 def _extract_amounts(text_):
     t = (text_ or "").translate(DIGITS_FA)
+    for _rx in _SMS_NOISE_RES:
+        t = _rx.sub(" ", t)
     nums = set()
     for m in re.finditer(r"\d[\d,٬،]*", t):
         raw = re.sub(r"[,٬،]", "", m.group(0))
@@ -11423,7 +17017,10 @@ async def sms_webhook(request):
             body = " ".join(" ".join(v) for v in qs.values())
     if "برداشت" in body and "واریز" not in body:
         return web.json_response({"ok": True, "matched": 0})
-    if "واریز" not in body and "deposit" not in body.lower() and "+" not in body:
+    if (
+        "واریز" not in body and "deposit" not in body.lower()
+        and not re.search(r"\+\s*[\d۰-۹٠-٩][\d۰-۹٠-٩,٬،]{3,}", body)
+    ):
         return web.json_response({"ok": True, "matched": 0})
     hits = sms_match(body)
     bot = GROWTH_BOT
@@ -11494,7 +17091,7 @@ async def job_cart(bot):
 # ۴) جبران تأخیر تحویل
 # ---------------------------------------------------------------------------
 async def job_comp(bot):
-    if not get_bool("comp_on"):
+    if not get_bool("comp_on") or not support_is_online():  # تأخیر خارج از ساعت کاری تقصیر ادمین نیست
         return
     amount = get_int("comp_amount")
     if amount <= 0:
@@ -11509,11 +17106,21 @@ async def job_comp(bot):
                 Request.status == "unanswered", Request.req_type.in_(SALE_TYPES), Request.price > 0,
                 Request.created_iso.isnot(None), Request.created_iso <= cutoff,
             )
-            .limit(30)
+            .limit(200)
             .all()
         )
         for r in rows:
             if glog_has(s, r.user_id, "comp", r.id):
+                continue
+            trusted = (
+                r.paid_wallet
+                or glog_has(s, r.user_id, "sms", r.id)
+                or s.query(Request.id)
+                .filter(Request.user_id == r.user_id, Request.status == "answered",
+                        Request.req_type.in_(["buy", "renew"]), Request.price > 0)
+                .first() is not None
+            )
+            if not trusted:  # رسید تأییدنشده از کاربر بدون سابقهٔ خرید جبران نمی‌گیرد
                 continue
             day_key = f"{r.user_id}:{today_iran().isoformat()}"
             if glog_has(s, r.user_id, "compday", day_key):
@@ -11597,6 +17204,8 @@ async def job_reminders(bot):
                 todo.append((c.id, c.user_id, c.config_name, left, c.service_id, target))
         s.commit()
     for cfg_id, uid, name, left, sid, stage in todo:
+        if stage == 4 and get_bool("autodel_on"):
+            continue  # وقتی حذف خودکار روشن است، هشدار «فردا حذف می‌شود» را خود آن job می‌فرستد
         n = esc(name or "")
         if stage == 1:
             msg = f"⏰ سرویس «{n}» {left} روز دیگه تموم می‌شه. برای تمدید روی دکمه زیر بزن 👇"
@@ -11739,7 +17348,7 @@ async def _anniversary(bot):
 
 
 async def job_growth_daily(bot):
-    for fn in (_winback, _drip, _anniversary):
+    for fn in (_winback, _drip, _anniversary, _gift_remind):
         try:
             await fn(bot)
         except Exception as e:  # noqa: BLE001
@@ -11766,11 +17375,12 @@ async def post_sale_feed(bot, plan_name, req_type):
         return
     _salefeed_last = now
     text_ = (get_setting("salefeed_text") or DEFAULTS["salefeed_text"]).replace("{plan}", esc(plan_name or ""))
-    markup = InlineKeyboardMarkup(
+    markup = channel_markup(InlineKeyboardMarkup(
         inline_keyboard=[[InlineKeyboardButton(text="🛒 خرید از ربات", url=f"https://t.me/{BOT_USERNAME}")]]
-    )
+    ))
+    text_ += channel_footer()
     try:
-        await bot.send_message(chat_id=chat_id, text=text_, reply_markup=markup)
+        await bot.send_message(chat_id=chat_id, text=text_, reply_markup=markup, disable_web_page_preview=True)
     except Exception as e:  # noqa: BLE001
         logging.warning("sale feed failed: %s", e)
 
@@ -11815,6 +17425,15 @@ async def checkin_handler(call: types.CallbackQuery):
     uid = call.from_user.id
     today = today_iran()
     with SessionLocal() as s:
+        has_buy = (
+            s.query(Request.id)
+            .filter(Request.user_id == uid, Request.status == "answered",
+                    Request.req_type.in_(["buy", "renew"]), Request.price > 0)
+            .first()
+        )
+        if not has_buy:
+            await call.answer("چک‌این بعد از اولین خرید فعال می‌شه 🙂", show_alert=True)
+            return
         if glog_has(s, uid, "checkin", today.isoformat()):
             await call.answer("امروز چک‌این کردی ✅ فردا دوباره بیا!", show_alert=True)
             return
@@ -11913,13 +17532,32 @@ def redeem_gift(uid, code):
             return 0, "قبلاً از این کد استفاده کردی."
         u = get_or_create_user(s, uid, lock=True)
         _b0 = u.balance or 0
-        u.balance = min(MAX_BALANCE, _b0 + (g.amount or 0))
+        if _b0 + (g.amount or 0) > MAX_BALANCE:  # کد مصرف نمی‌شود و مبلغ بی‌صدا بریده نمی‌شود
+            return 0, "با این کد موجودی کیف پولت از سقف مجاز بیشتر می‌شه؛ اول از موجودیت استفاده کن."
+        u.balance = _b0 + (g.amount or 0)
         wlog(s, uid, _b0, u.balance, "gift_code", code)
         g.used_count = (g.used_count or 0) + 1
         s.add(GiftUse(gift_id=g.id, user_id=uid))
         amount = g.amount or 0
         s.commit()
     return amount, ""
+
+
+_gift_fails = {}
+
+
+async def redeem_gift_limited(uid, code):
+    now = time.time()
+    recent = [t for t in _gift_fails.get(uid, []) if now - t < 600]
+    if len(recent) >= 5:
+        return 0, "تلاش‌های ناموفق زیاد بود؛ چند دقیقه دیگه دوباره امتحان کن."
+    amount, err = await asyncio.to_thread(redeem_gift, uid, code)
+    if err:
+        recent.append(now)
+    _gift_fails[uid] = recent
+    if len(_gift_fails) > 5000:
+        _gift_fails.clear()
+    return amount, err
 
 
 @dp.callback_query(F.data == "gift_start")
@@ -11931,7 +17569,7 @@ async def gift_start(call: types.CallbackQuery, state: FSMContext):
 
 @dp.message(GrowthState.waiting_gift, F.text)
 async def gift_entered(message: types.Message, state: FSMContext):
-    amount, err = await asyncio.to_thread(redeem_gift, message.from_user.id, message.text)
+    amount, err = await redeem_gift_limited(message.from_user.id, message.text)
     if err:
         await message.answer(f"❌ {err}\nدوباره بفرست یا /start بزن.", reply_markup=back_home_markup())
         return
@@ -11944,7 +17582,7 @@ async def redeem_cmd(message: types.Message, command: CommandObject):
     if not command.args:
         await message.answer("استفاده: <code>/redeem کد</code>", reply_markup=back_home_markup())
         return
-    amount, err = await asyncio.to_thread(redeem_gift, message.from_user.id, command.args)
+    amount, err = await redeem_gift_limited(message.from_user.id, command.args)
     await message.answer(f"🎉 {amount:,} تومان به کیف پولت اضافه شد!" if not err else f"❌ {err}", reply_markup=back_home_markup())
 
 
@@ -11961,7 +17599,7 @@ async def gift_admin_cmd(message: types.Message, command: CommandObject):
     codes = []
     with SessionLocal() as s:
         for _ in range(count):
-            code = "GIFT" + secrets.token_hex(3).upper()
+            code = "GIFT" + secrets.token_hex(5).upper()
             s.add(
                 GiftCode(
                     code=code, amount=min(amount, MAX_BALANCE), max_uses=uses, used_count=0, is_active=True,
@@ -12002,6 +17640,16 @@ async def transfer_cmd(message: types.Message, command: CommandObject):
             _rows = {u_.user_id: u_ for u_ in (s.get(User, i_, with_for_update=True) for i_ in sorted({uid, to_id}))
                      if u_ is not None}  # قفل به ترتیب ثابت: جلوگیری از deadlock
             me, to = _rows.get(uid), _rows.get(to_id)
+            if me is None:
+                return
+            if get_bool("transfer_require_purchase") and not (
+                s.query(Request.id)
+                .filter(Request.user_id == uid, Request.status == "answered",
+                        Request.req_type.in_(SALE_TYPES), Request.price > 0)
+                .first()
+            ):
+                await message.answer("انتقال اعتبار بعد از اولین خرید فعال می‌شه 🙂", reply_markup=back_home_markup())
+                return
             if to is None or to.is_banned:
                 await message.answer("گیرنده پیدا نشد (باید قبلاً ربات رو استارت کرده باشه).", reply_markup=back_home_markup())
                 return
@@ -12089,10 +17737,311 @@ async def funnel_cmd(message: types.Message):
     await message.answer(out)
 
 
+def _adjlist_view():
+    with SessionLocal() as s:
+        rows = (
+            s.query(WalletTx).filter(WalletTx.reason.in_(["admin_adjust", ADJ_STAT]))
+            .order_by(WalletTx.id.desc()).limit(15).all()
+        )
+        data = [(r.id, r.user_id, int(r.delta or 0), r.created_iso or "", r.reason == ADJ_STAT) for r in rows]
+    if not data:
+        return "هنوز هیچ تغییر دستی موجودی ثبت نشده.", None
+    text_ = (
+        "✏️ <b>تغییرهای دستی موجودی (۱۵ مورد آخر)</b>\n\n"
+        "روی هر مورد بزن تا در آمار واریز لحاظ شود (✅) یا دوباره لغو شود. "
+        "اصلاحِ یک تایید شارژ اشتباه را اینجا علامت بزن.\n\n"
+    )
+    kb = []
+    for tid, uid, delta, iso, on in data:
+        text_ += f"{'✅' if on else '▫️'} #{tid} | کاربر <code>{uid}</code> | {delta:+,} | {iso.replace('T', ' ')}\n"
+        kb.append([InlineKeyboardButton(
+            text=f"{'✅' if on else '▫️'} {delta:+,} تومان | {uid} | {iso[:10]}", callback_data=f"adjls_{tid}"
+        )])
+    return text_, InlineKeyboardMarkup(inline_keyboard=kb)
+
+
+@dp.message(Command("adjlist"), Perm("balance"))
+async def adjlist_cmd(message: types.Message):
+    text_, markup = _adjlist_view()
+    await message.answer(text_, reply_markup=markup)
+
+
+@dp.callback_query(F.data.regexp(r"^adjls_\d+$"), Perm("balance"))
+async def adjlist_toggle(call: types.CallbackQuery):
+    txid = int(call.data.split("_")[1])
+    with SessionLocal() as s:
+        tx = s.get(WalletTx, txid)
+        if tx is None or tx.reason not in ("admin_adjust", ADJ_STAT):
+            await call.answer("این مورد پیدا نشد.", show_alert=True)
+            return
+        on = tx.reason != ADJ_STAT
+        tx.reason = ADJ_STAT if on else "admin_adjust"
+        delta, tuid = int(tx.delta or 0), tx.user_id
+        s.commit()
+    log_action(call.from_user.id, f"{'لحاظ' if on else 'لغو لحاظ'} تغییر موجودی کاربر {tuid} ({delta:+,}) در آمار واریز")
+    await call.answer(f"✅ {delta:+,} لحاظ شد." if on else "↩️ لغو شد.")
+    text_, markup = _adjlist_view()
+    await edit_or_send(call, text_, markup)
+
+
+@dp.message(Command("statfix"), MainAdmin())
+async def statfix_cmd(message: types.Message):
+    """/statfix مبلغ [تاریخ شمسی] [توضیح] — اصلاح دستی آمار واریز (مثلاً /statfix -500000 1405/08/20)."""
+    parts = (message.text or "").translate(DIGITS_FA).replace(",", "").split(maxsplit=3)
+    if len(parts) < 2 or not parts[1].lstrip("+-").isdigit():
+        await message.answer(
+            "📝 <b>اصلاح آمار واریز</b>\n\n"
+            "<code>/statfix -500000</code> ← کم‌کردن ۵۰۰ هزار از واریز امروز\n"
+            "<code>/statfix -500000 1405/08/20</code> ← برای تاریخ مشخص (شمسی)\n"
+            "<code>/statfix +200000 1405/08/20 توضیح</code> ← افزودن\n\n"
+            "این فقط آمار را اصلاح می‌کند و به موجودی هیچ کاربری دست نمی‌زند."
+        )
+        return
+    amount = int(parts[1])
+    when = today_iran()
+    if len(parts) >= 3:
+        try:
+            jy, jm, jd = [int(x) for x in re.split(r"[/-]", parts[2])]
+            when = jdatetime.date(jy, jm, jd).togregorian()
+        except Exception:  # noqa: BLE001
+            await message.answer("تاریخ نامعتبر است. مثال: 1405/08/20")
+            return
+    note = parts[3] if len(parts) >= 4 else ""
+    with SessionLocal() as s:
+        s.add(WalletTx(
+            user_id=0, delta=amount, before=0, after=0, reason=ADJ_STAT,
+            ref=f"statfix:{note}"[:200], by=message.from_user.id, created_iso=f"{when.isoformat()}T12:00",
+        ))
+        s.commit()
+    log_action(message.from_user.id, f"اصلاح دستی آمار واریز: {amount:+,} در {when.isoformat()} {note}")
+    await message.answer(f"✅ {amount:+,} تومان در آمار واریز تاریخ {when.isoformat()} (میلادی) لحاظ شد.")
+
+
+# ---------------------------------------------------------------------------
+# اصلاح شارژهای تاییدشده (دکمه‌ای، قابل برگشت، با جلوگیری از دوباره‌کم‌شدن)
+# مبلغ هر شارژ فقط در Request.price است؛ پس با اصلاح همان، آمار کلی، آمار هفتگی/ماهانه
+# و تاریخچهٔ کاربر (render_history) با هم درست می‌شوند. به موجودی کاربر دست نمی‌زند.
+# ---------------------------------------------------------------------------
+class CFState(StatesGroup):
+    waiting_amount = State()
+
+
+CF_PAGE = 8
+CF_MAX = 100_000_000
+
+
+def _cf_orig(rid):
+    """مبلغ اصلی شارژ پیش از اولین اصلاح؛ None یعنی هنوز اصلاح نشده."""
+    v = (get_setting(f"cf_orig_{rid}") or "").strip()
+    return int(v) if v.isdigit() else None
+
+
+def _cf_apply(rid, new_price, admin_id):
+    """مبلغ شارژ را عوض می‌کند. خروجی: (old, new) یا None اگر پیدا نشد."""
+    with SessionLocal() as s:
+        r = s.get(Request, rid)
+        if r is None or r.req_type != "charge" or r.status != "answered":
+            return None
+        old = int(r.price or 0)
+        r.price = int(new_price)
+        s.commit()
+    orig = _cf_orig(rid)
+    if orig is None and old != new_price:
+        set_setting(f"cf_orig_{rid}", old)
+    elif orig is not None and orig == new_price:
+        set_setting(f"cf_orig_{rid}", "")  # به مبلغ اصلی برگشت
+    log_action(admin_id, f"اصلاح مبلغ شارژ #{rid} در آمار: {old:,} ← {int(new_price):,}")
+    return old, int(new_price)
+
+
+def _cf_list_view(offset=0):
+    offset = max(0, int(offset))
+    with SessionLocal() as s:
+        q = s.query(Request).filter(Request.status == "answered", Request.req_type == "charge")
+        total = q.count()
+        rows = [
+            (r.id, r.user_id, int(r.price or 0), (r.answered_at or "")[:10])
+            for r in q.order_by(Request.id.desc()).offset(offset).limit(CF_PAGE).all()
+        ]
+    b = InlineKeyboardButton
+    text_ = (
+        "🛠 <b>اصلاح شارژهای تاییدشده</b>\n\n"
+        "روی شارژی که اشتباه تایید شده بزن؛ مبلغش را در آمار کلی و تاریخچهٔ کاربر اصلاح می‌کنی. "
+        "موجودی کیف پول کاربر عوض نمی‌شود و همه‌چیز قابل برگشت است.\n"
+        "✏️ = قبلاً اصلاح شده.\n\n"
+        f"تعداد کل شارژها: {total}"
+    )
+    kb = []
+    for rid, uid, price, d in rows:
+        mark = "✏️" if _cf_orig(rid) is not None else "💳"
+        kb.append([b(text=f"{mark} #{rid} | {price:,} | {uid} | {d}", callback_data=f"cf_v_{rid}")])
+    nav = []
+    if offset > 0:
+        nav.append(b(text="◀️ جدیدتر", callback_data=f"cf_menu_{max(0, offset - CF_PAGE)}"))
+    if offset + CF_PAGE < total:
+        nav.append(b(text="قدیمی‌تر ▶️", callback_data=f"cf_menu_{offset + CF_PAGE}"))
+    if nav:
+        kb.append(nav)
+    kb.append([b(text="✏️ اصلاح‌های دستی موجودی", callback_data="cf_adjl")])
+    kb.append([b(text="🔙 آمار کلی", callback_data="admin_sales_stats")])
+    return text_, InlineKeyboardMarkup(inline_keyboard=kb)
+
+
+def _cf_detail_view(rid, note=""):
+    b = InlineKeyboardButton
+    with SessionLocal() as s:
+        r = s.get(Request, rid)
+        if r is None or r.req_type != "charge":
+            return "این شارژ پیدا نشد.", InlineKeyboardMarkup(
+                inline_keyboard=[[b(text="🔙 لیست شارژها", callback_data="cf_menu_0")]]
+            )
+        uid, price, answered = r.user_id, int(r.price or 0), r.answered_at or ""
+        u = s.get(User, uid)
+        uname = esc(user_display(u)) if u else "—"
+        adj = []
+        try:
+            jy, jm, jd = [int(x) for x in answered[:10].split("/")]
+            gday = jdatetime.date(jy, jm, jd).togregorian().isoformat()
+            adj = [
+                (t.id, t.user_id, int(t.delta or 0))
+                for t in s.query(WalletTx)
+                .filter(WalletTx.reason == ADJ_STAT, WalletTx.created_iso.like(f"{gday}%"))
+                .order_by(WalletTx.id.desc()).limit(6).all()
+            ]
+        except Exception:  # noqa: BLE001
+            adj = []
+    orig = _cf_orig(rid)
+    text_ = (note + "\n\n" if note else "") + (
+        f"💳 <b>شارژ #{rid}</b>\n\n"
+        f"👤 کاربر: <code>{uid}</code> {uname}\n"
+        f"🗓 تایید: {answered or '—'}\n"
+        f"💰 مبلغ در آمار: <b>{price:,}</b> تومان\n"
+    )
+    if orig is not None:
+        text_ += f"↩️ مبلغ اصلی: {orig:,} تومان\n"
+    if adj:
+        text_ += (
+            "\n⚠️ این اصلاح‌های دستی هنوز در آمار همان روز لحاظ شده‌اند. اگر برای همین شارژ اشتباه "
+            "ثبت کرده بودی، خاموششان کن تا مبلغ دو بار کم نشود:\n"
+            + "\n".join(f"• #{tid} | کاربر {tu} | {d:+,}" for tid, tu, d in adj)
+        )
+    kb = [[b(text="✏️ تغییر مبلغ", callback_data=f"cf_e_{rid}")]]
+    if price != 0:
+        kb[0].append(b(text="🚫 حذف از آمار", callback_data=f"cf_z_{rid}"))
+    if orig is not None:
+        kb.append([b(text=f"↩️ برگرداندن مبلغ اصلی ({orig:,})", callback_data=f"cf_u_{rid}")])
+    for tid, tu, d in adj:
+        kb.append([b(text=f"⚠️ خاموش‌کردن اصلاح #{tid} ({d:+,})", callback_data=f"cf_o_{rid}_{tid}")])
+    kb.append([b(text="👤 مدیریت کاربر (تغییر موجودی)", callback_data=f"manage_user_{uid}")])
+    kb.append([b(text="🔙 لیست شارژها", callback_data="cf_menu_0")])
+    return text_, InlineKeyboardMarkup(inline_keyboard=kb)
+
+
+@dp.message(Command("charges"), Perm("stats"))
+async def cf_cmd(message: types.Message, state: FSMContext):
+    await state.clear()
+    text_, markup = _cf_list_view(0)
+    await message.answer(text_, reply_markup=markup)
+
+
+@dp.callback_query(F.data.regexp(r"^cf_menu_\d+$"), Perm("stats"))
+async def cf_menu_handler(call: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await call.answer()
+    text_, markup = _cf_list_view(int(call.data.split("_")[2]))
+    await edit_or_send(call, text_, markup)
+
+
+@dp.callback_query(F.data.regexp(r"^cf_v_\d+$"), Perm("stats"))
+async def cf_view_handler(call: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await call.answer()
+    text_, markup = _cf_detail_view(int(call.data.split("_")[2]))
+    await edit_or_send(call, text_, markup)
+
+
+@dp.callback_query(F.data == "cf_adjl", Perm("balance"))
+async def cf_adjl_handler(call: types.CallbackQuery):
+    await call.answer()
+    text_, markup = _adjlist_view()
+    back = [InlineKeyboardButton(text="🔙 اصلاح شارژها", callback_data="cf_menu_0")]
+    rows = (list(markup.inline_keyboard) if markup else []) + [back]
+    await edit_or_send(call, text_, InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@dp.callback_query(F.data.regexp(r"^cf_e_\d+$"), Perm("stats"))
+async def cf_edit_handler(call: types.CallbackQuery, state: FSMContext):
+    rid = int(call.data.split("_")[2])
+    await call.answer()
+    await state.set_state(CFState.waiting_amount)
+    await state.update_data(cf_rid=rid)
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="🔙 انصراف", callback_data=f"cf_v_{rid}")]]
+    )
+    await edit_or_send(call, f"💰 مبلغ درستِ شارژ #{rid} را به تومان بفرست (برای حذف از آمار: 0):", markup)
+
+
+@dp.message(CFState.waiting_amount, Perm("stats"))
+async def cf_amount_save(message: types.Message, state: FSMContext):
+    raw = (message.text or "").translate(DIGITS_FA).replace(",", "").replace("،", "").strip()
+    if not raw.isdigit() or int(raw) > CF_MAX:
+        await message.answer("مبلغ نامعتبر است. فقط عدد (تومان) بفرست، یا «🔙 انصراف» را بزن.")
+        return
+    rid = (await state.get_data()).get("cf_rid")
+    await state.clear()
+    res = _cf_apply(rid, int(raw), message.from_user.id)
+    if res is None:
+        await message.answer("این شارژ پیدا نشد.")
+        return
+    text_, markup = _cf_detail_view(rid, f"✅ مبلغ شارژ #{rid} در آمار از {res[0]:,} به {res[1]:,} تومان اصلاح شد.")
+    await message.answer(text_, reply_markup=markup)
+
+
+@dp.callback_query(F.data.regexp(r"^cf_z_\d+$"), Perm("stats"))
+async def cf_zero_handler(call: types.CallbackQuery):
+    rid = int(call.data.split("_")[2])
+    res = _cf_apply(rid, 0, call.from_user.id)
+    await call.answer("از آمار حذف شد." if res else "پیدا نشد.", show_alert=not res)
+    text_, markup = _cf_detail_view(rid, f"✅ شارژ #{rid} از آمار حذف شد (قابل برگشت)." if res else "")
+    await edit_or_send(call, text_, markup)
+
+
+@dp.callback_query(F.data.regexp(r"^cf_u_\d+$"), Perm("stats"))
+async def cf_undo_handler(call: types.CallbackQuery):
+    rid = int(call.data.split("_")[2])
+    orig = _cf_orig(rid)
+    if orig is None:
+        await call.answer("مبلغ اصلی ثبت نشده.", show_alert=True)
+        return
+    _cf_apply(rid, orig, call.from_user.id)
+    await call.answer("به مبلغ اصلی برگشت.")
+    text_, markup = _cf_detail_view(rid, f"↩️ شارژ #{rid} به مبلغ اصلی ({orig:,}) برگشت.")
+    await edit_or_send(call, text_, markup)
+
+
+@dp.callback_query(F.data.regexp(r"^cf_o_\d+_\d+$"), Perm("balance"))
+async def cf_adj_off_handler(call: types.CallbackQuery):
+    _, _, rid, txid = call.data.split("_")
+    with SessionLocal() as s:
+        tx = s.get(WalletTx, int(txid))
+        if tx is None or tx.reason != ADJ_STAT:
+            await call.answer("این مورد قبلاً خاموش شده.", show_alert=True)
+        else:
+            tx.reason = "admin_adjust"
+            delta, tuid = int(tx.delta or 0), tx.user_id
+            s.commit()
+            log_action(call.from_user.id, f"لغو لحاظ تغییر موجودی کاربر {tuid} ({delta:+,}) در آمار واریز (از اصلاح شارژ #{rid})")
+            await call.answer(f"↩️ {delta:+,} از آمار خارج شد.")
+    text_, markup = _cf_detail_view(int(rid))
+    await edit_or_send(call, text_, markup)
+
+
 @dp.message(Command("sources"), MainAdmin())
 async def sources_cmd(message: types.Message):
     with SessionLocal() as s:
-        users = s.query(User.user_id, User.src).filter(User.src.isnot(None), User.src != "").all()
+        users = s.query(User.user_id, User.src, User.joined_channel, User.left_channel).filter(
+            User.src.isnot(None), User.src != ""
+        ).all()
         rev = {
             r[0]: (r[1], r[2] or 0)
             for r in s.query(Request.user_id, func.count(Request.id), func.sum(Request.price))
@@ -12101,21 +18050,51 @@ async def sources_cmd(message: types.Message):
             .all()
         }
     agg = {}
-    for uid, src in users:
-        a = agg.setdefault(src, [0, 0, 0])
-        a[0] += 1
+    for uid, src, joined, left in users:
+        a = agg.setdefault(src, dict(n=0, buyers=0, rev=0, stay=0, gone=0))
+        a["n"] += 1
+        if joined:
+            a["gone" if left else "stay"] += 1
         if uid in rev:
-            a[1] += 1
-            a[2] += int(rev[uid][1])
+            a["buyers"] += 1
+            a["rev"] += int(rev[uid][1])
     if not agg:
         link = f"https://t.me/{BOT_USERNAME}?start=src_" if BOT_USERNAME else "https://t.me/ربات?start=src_"
         await message.answer(f"هنوز منبعی ثبت نشده.\nلینک رهگیری بساز: <code>{link}نام_کانال</code>")
         return
-    out = "🔗 <b>منابع جذب کاربر</b>\n\n"
-    for src, (n, b, r) in sorted(agg.items(), key=lambda kv: -kv[1][2]):
-        out += f"• <code>{esc(src)}</code>: {n} کاربر | {b} خریدار | {r:,} تومان\n"
-    out += f"\nساخت لینک: <code>https://t.me/{BOT_USERNAME}?start=src_نام</code>"
-    await message.answer(out)
+    has_ch = watched_channel_ref() is not None  # کانال عضویت اجباری/پایش تنظیم شده؟
+    blocks = []
+    for src, a in sorted(agg.items(), key=lambda kv: -kv[1]["rev"]):
+        n = a["n"]
+        blk = f"• <code>{esc(src)}</code> — {n} کاربر\n"
+        if has_ch:
+            never = n - a["stay"] - a["gone"]
+            blk += (
+                f"   ✅ ماندند {a['stay']} ({a['stay'] * 100 // max(1, n)}٪) | "
+                f"🚪 رفتند {a['gone']} | ❌ عضو نشدند {never}\n"
+            )
+        blk += f"   🛒 {a['buyers']} خریدار | {a['rev']:,} تومان\n"
+        blocks.append(blk)
+    tail = ""
+    if has_ch:
+        tail += (
+            "\nℹ️ «عضو نشدند» = هنوز عضو نشده‌اند (یا قبل از شروع این ثبت کانال را ترک کرده‌اند). "
+            "«رفتند» = عضو شدند و بعد کانال را ترک کردند."
+        )
+        if not _member_scan["ts"]:
+            tail += "\nبرای دقت بیشتر، یک بار در «گزارش خروج کاربران» دکمهٔ «اسکن عضویت کانال» را بزن."
+    else:
+        tail += "\nℹ️ برای دیدن ماندگاری در کانال، کانال عضویت اجباری را در تنظیمات وارد کن."
+    tail += f"\n\nساخت لینک: <code>https://t.me/{BOT_USERNAME}?start=src_نام</code>"
+    msgs, cur = [], "🔗 <b>منابع جذب کاربر</b>\n\n"
+    for blk in blocks:
+        if len(cur) + len(blk) > 3500:
+            msgs.append(cur)
+            cur = ""
+        cur += blk
+    msgs.append(cur + tail)
+    for m_ in msgs:
+        await message.answer(m_)
 
 
 @dp.message(Command("profit"), MainAdmin())
@@ -12144,11 +18123,11 @@ async def profit_cmd(message: types.Message, command: CommandObject):
     out = f"💹 <b>سود تخمینی{f' ({days} روز اخیر)' if days else ''}</b> | هزینه هر گیگ {cost:,}\n\n"
     for margin, name, cnt, rev, c in lines[:15]:
         out += (
-            f"• {esc(name or '')}: {cnt} فروش | درآمد {rev:,} | "
+            f"• {esc(name or '')}: {cnt} فروش | ارزش فروش {rev:,} | "
             + (f"سود {margin:,} ({margin * 100 // rev if rev else 0}٪)" if c is not None else "هزینه نامشخص")
             + "\n"
         )
-    out += f"\n💰 درآمد کل: {tot_rev:,}\n📉 هزینه تخمینی: {tot_cost:,}\n✅ سود تخمینی: {tot_rev - tot_cost:,}"
+    out += f"\n🛒 ارزش کل فروش: {tot_rev:,}\n📉 هزینه تخمینی: {tot_cost:,}\n✅ سود تخمینی: {tot_rev - tot_cost:,}\n<i>سود روی ارزش فروش (کارت + کیف پول) حساب می‌شود؛ واریز واقعی جداست.</i>"
     await message.answer(out)
 
 
@@ -12250,6 +18229,10 @@ DEFAULTS.update(
         # --- اعتمادسازی ---
         "social_on": "1",
         "social_min": "50",
+        "social_total_on": "1",
+        "social_users_add": "0",
+        "social_sales_add": "0",
+        "social_cust_add": "0",
         "social_deliv_min": "20",
         "status_line_on": "1",
         "lastdeliv_on": "1",
@@ -12345,6 +18328,10 @@ SETTINGS.update(
         # --- trust ---
         "social_on": dict(page="trust", type="toggle", label="خط آمار زیر خوش‌آمد (مشتری / رضایت / زمان تحویل)"),
         "social_min": dict(page="trust", type="num", label="حداقل تعداد نظر و مشتری برای نمایش (زیر این عدد نمایش داده نمی‌شود)", min=1, max=100000),
+        "social_total_on": dict(page="trust", type="toggle", label="نمایش «تعداد کل کاربران / تعداد کل فروش» زیر خوش‌آمد"),
+        "social_users_add": dict(page="trust", type="num", label="تعداد کاربران قبلی (واقعی، قبل از ربات) که به کل کاربران اضافه شود", min=0, max=10000000),
+        "social_sales_add": dict(page="trust", type="num", label="تعداد فروش‌های قبلی (واقعی، قبل از ربات) که به کل فروش اضافه شود", min=0, max=10000000),
+        "social_cust_add": dict(page="trust", type="num", label="تعداد مشتری فعال قبلی (واقعی، قبل از ربات) که به مشتریان فعال اضافه شود", min=0, max=10000000),
         "social_deliv_min": dict(page="trust", type="num", label="حداقل تعداد تحویل برای نمایش میانگین زمان", min=1, max=10000),
         "status_line_on": dict(page="trust", type="toggle", label="خط وضعیت سرورها (🟢/🔴؛ فقط با مانیتور روشن)"),
         "lastdeliv_on": dict(page="trust", type="toggle", label="نمایش «آخرین تحویل: X دقیقه پیش»"),
@@ -12428,6 +18415,7 @@ UB_ITEMS["support"].insert(-1, dict(key="check", label="🩺 چک وضعیت س�
 UB_ITEMS["support"].insert(-1, dict(key="statuspage", label="📡 وضعیت سرویس‌ها", cb=CB.STATUS, wide=True, cond="statuspage"))
 UB_ITEMS["support"].insert(-1, dict(key="reviews", label="💬 نظرات مشتریان", cb=CB.REVIEWS, wide=True, cond="reviews"))
 UB_ITEMS["account"].insert(1, dict(key="invoice", label="🧾 آخرین فاکتور", cb=CB.INV_LAST, wide=True))
+UB_ITEMS["account"].insert(2, dict(key="admin", label="⚙️ پنل مدیریت", cb="admin_home", wide=True, cond="admin"))
 UB_ITEMS["svc"].insert(-2, dict(key="check", label="🩺 چک وضعیت", cb=CB.CHK + "{id}", cond="link"))
 UB_ITEMS["svc"].insert(-2, dict(key="addon", label="➕ حجم/روز اضافه", cb=CB.ADDON + "{id}", cond="addon"))
 UB_ITEMS["deliv"].insert(-1, dict(key="help", label="🆘 کمک می‌خواهم", cb=CB.HELP, wide=True, cond="help", hide_default=True))
@@ -12522,6 +18510,59 @@ def wlog(s, uid, before, after, reason, ref="", by=None):
             ref=str(ref if ref is not None else ""), by=by, created_iso=iso_now_minute(),
         )
     )
+    try:
+        _lots_on_change(s, uid, after - before, reason, ref)
+    except Exception as e:  # noqa: BLE001
+        logging.warning("credit lot update failed for %s: %s", uid, e)
+
+
+_LOT_SCOPE = {
+    "club_redeem": "gift_exp_cashback",
+    "start_gift": "gift_exp_welcome", "admin_gift_all": "gift_exp_welcome",
+    "charge_bonus": "gift_exp_other", "referral_reward": "gift_exp_other", "invitee_reward": "gift_exp_other",
+    "lottery": "gift_exp_other", "gift_code": "gift_exp_other",
+}
+
+
+def lot_days(reason):
+    """تعداد روز اعتبار برای این نوع اعتبار رایگان؛ ۰ = منقضی نمی‌شود."""
+    days = get_int("gift_expire_days")
+    key = _LOT_SCOPE.get(reason)
+    return days if days > 0 and key and get_bool(key) else 0
+
+
+def expiry_note(reason):
+    d = lot_days(reason)
+    return f"⏳ این اعتبار تا {d} روز معتبر است.\n" if d else ""
+
+
+def _lots_on_change(s, uid, delta, reason, ref):
+    """نگه‌داری «بسته‌های اعتبار»: ورودی رایگان بسته می‌سازد؛ هر خروجی اول از بسته‌های رایگان (نزدیک‌ترین انقضا) کم می‌کند."""
+    if delta > 0:
+        days = lot_days(reason)
+        if days > 0:
+            exp = (now_iran().replace(tzinfo=None) + timedelta(days=days)).strftime("%Y-%m-%dT23:59")
+            s.add(CreditLot(user_id=uid, reason=reason, ref=str(ref if ref is not None else ""), amount=delta,
+                            remaining=delta, created_iso=iso_now_minute(), expires_iso=exp, warned=False))
+        return
+    if delta < 0 and reason != "gift_expired":
+        need = -delta
+        lots = s.query(CreditLot).filter(CreditLot.user_id == uid, CreditLot.remaining > 0).order_by(CreditLot.expires_iso, CreditLot.id).all()
+        if reason == "admin_gift_all_reverse":  # برگشت هدیه: اول از بسته‌های همان کمپین
+            lots.sort(key=lambda x: (x.ref != str(ref), x.expires_iso or "", x.id))
+        for lot in lots:
+            if need <= 0:
+                break
+            take = min(lot.remaining, need)
+            lot.remaining -= take
+            need -= take
+
+
+def wlog_charge(s, uid, before, price, bonus, ref="", by=None):
+    """شارژ تأییدشده را در دو ردیف می‌نویسد: واریز واقعی (charge_confirmed) و بونوس شارژ (charge_bonus)؛ زنجیرهٔ قبل/بعد پیوسته می‌ماند."""
+    mid = int(before or 0) + int(price or 0)
+    wlog(s, uid, before, mid, "charge_confirmed", ref, by)
+    wlog(s, uid, mid, mid + int(bonus or 0), "charge_bonus", ref, by)
 
 
 def v3_touch(u):
@@ -12595,9 +18636,29 @@ def social_stats():
             )
             n_rate, avg = s.query(func.count(Rating.id), func.avg(Rating.score)).first()
         mins = delivery_minutes_list(50)
+        since = (today_iran() - timedelta(days=7)).isoformat()
+        with SessionLocal() as s2:
+            week = (
+                s2.query(func.count(func.distinct(Request.user_id)))
+                .filter(
+                    Request.status == "answered", Request.req_type.in_(("buy", "renew")),
+                    Request.created_iso >= since,
+                )
+                .scalar()
+                or 0
+            )
+        with SessionLocal() as s3:
+            total_users = s3.query(func.count(User.user_id)).scalar() or 0
+            total_sales = (
+                s3.query(func.count(Request.id))
+                .filter(Request.status == "answered", Request.req_type.in_(SALE_TYPES), *_excl())
+                .scalar()
+                or 0
+            )
         return dict(
+            total_users=int(total_users), total_sales=int(total_sales),
             customers=int(cust), n_rate=int(n_rate or 0), avg=float(avg) if avg is not None else None,
-            deliv=trimmed_mean(mins), n_deliv=len(mins),
+            deliv=trimmed_mean(mins), n_deliv=len(mins), week=int(week),
         )
 
     return v3_cached("social", 600, calc)
@@ -12609,8 +18670,15 @@ def social_line():
     st = social_stats()
     need, need_d = max(1, get_int("social_min")), max(1, get_int("social_deliv_min"))
     parts = []
-    if st["customers"] >= need:
-        parts.append(f"👥 {fa(st['customers'])} مشتری فعال")
+    if get_bool("social_total_on"):
+        tu = st.get("total_users", 0) + max(0, get_int("social_users_add"))
+        ts = st.get("total_sales", 0) + max(0, get_int("social_sales_add"))
+        parts.append(f"👥 تعداد کل کاربران: {fa(tu)} | 🛒 تعداد کل فروش: {fa(ts)}")
+    if get_bool("social_week_on") and st.get("week", 0) >= max(1, get_int("social_week_min")):
+        parts.append(f"🔥 این هفته {fa(st['week'])} نفر خرید کردن")
+    cust_total = st["customers"] + max(0, get_int("social_cust_add"))
+    if cust_total >= need:
+        parts.append(f"👥 {fa(cust_total)} مشتری فعال")
     if st["n_rate"] >= need and st["avg"] is not None:
         parts.append(f"⭐ میانگین رضایت {fa(round(st['avg'], 1))} از ۵")
     if st["n_deliv"] >= need_d and st["deliv"] is not None:
@@ -12783,13 +18851,18 @@ def invoice_text(req_id, uid=None):
     return out
 
 
-def invoice_line(req_id, uid):
-    """خلاصهٔ یک‌خطی فاکتور برای قرارگرفتن داخل پیام تحویل سرویس."""
+def invoice_line(req_id, uid, end=None):
+    """خلاصهٔ فاکتور برای قرارگرفتن داخل پیام تحویل سرویس (با تاریخ پایان، شبیه رسید)."""
     with SessionLocal() as s:
         r = s.get(Request, req_id)
         if r is None or r.user_id != uid:
             return ""
-        price, wallet = r.price or 0, bool(r.paid_wallet)
+        price, wallet, plan = r.price or 0, bool(r.paid_wallet), r.plan_name
+    if end and get_bool("receipt_card_on"):
+        return (
+            f"🧾 رسید <code>SW-{req_id:06d}</code> | {price:,} تومان | {'کیف پول' if wallet else 'کارت‌به‌کارت'}\n"
+            f"📦 {esc(plan or '')} | 📅 پایان: {end}"
+        )
     return f"🧾 فاکتور <code>SW-{req_id:06d}</code> | {price:,} تومان | {'کیف پول' if wallet else 'کارت‌به‌کارت'}"
 
 
@@ -13444,6 +19517,7 @@ async def v3_payhelp_question(message: types.Message, state: FSMContext):
     markup = InlineKeyboardMarkup(
         inline_keyboard=[[b(text="💬 پاسخ", callback_data=f"ticket_reply_{tid}"), b(text="✅ بستن تیکت", callback_data=f"ticket_close_{tid}")]]
         + canned_rows(tid)
+        + ai_draft_rows(tid)
     )
     await notify_staff(
         message.bot,
@@ -13869,10 +19943,21 @@ async def v3_addon_receipt(message: types.Message, state: FSMContext):
 
 async def v3_addon_confirmed(call, uid, plan, info, extra, markup, req_id):
     await append_status(call, f"✅ وضعیت: افزونه تأیید شد.\n{info}", markup)
+    is_gb = info.startswith("📦")
     try:
-        await call.bot.send_message(chat_id=uid, text=f"✅ {esc(plan or '')} با موفقیت فعال شد.\n{info.split('(')[0].strip()}")
+        if is_gb:
+            msg = f"✅ {esc(plan or '')} تأیید شد و به‌زودی روی سرویست اعمال می‌شه."
+        else:
+            msg = f"✅ {esc(plan or '')} با موفقیت فعال شد.\n{info.split('(')[0].strip()}"
+        await call.bot.send_message(chat_id=uid, text=msg)
     except Exception as e:  # noqa: BLE001
         logging.error("notify addon failed: %s", e)
+    if is_gb:
+        await notify_staff(
+            call.bot,
+            f"📌 <b>یادآور:</b> افزونهٔ حجم «{esc(plan or '')}» برای کاربر <code>{uid}</code> تأیید شد؛ "
+            "حجم را در پنل سرویس اعمال کنید.",
+        )
     await post_purchase_notifications(call.bot, uid, extra[0], extra[1])
     await send_invoice(call.bot, uid, req_id)
 
@@ -14016,10 +20101,77 @@ async def job_v3_downsell(bot):
 WL_REASONS = {
     "wallet_purchase": "خرید با کیف پول", "wallet_addon": "خرید افزونه با کیف پول", "referral_reward": "پاداش دعوت",
     "invitee_reward": "هدیهٔ دعوت‌شده", "charge_confirmed": "شارژ تأییدشده", "refund_rejected": "بازگشت وجه (رد سفارش)",
-    "admin_adjust": "تغییر دستی ادمین", "club_redeem": "تبدیل امتیاز باشگاه", "delay_compensation": "جبران تأخیر",
+    "admin_adjust": "تغییر دستی ادمین", ADJ_STAT: "تغییر دستی ادمین (لحاظ‌شده در آمار)", "club_redeem": "تبدیل امتیاز باشگاه", "delay_compensation": "جبران تأخیر",
     "gift_code": "کد هدیه", "transfer_out": "انتقال به کاربر", "transfer_in": "دریافت انتقال", "lottery": "جایزه قرعه‌کشی",
     "baseline_fix": "اصلاح مبنا (ادمین)",
+    "comp_reverse": "برگشت جبران تأخیر (سفارش رد شد)",
+    "charge_bonus": "بونوس شارژ (اعتبار رایگان)", "gift_buy": "خرید کد هدیه", "agent_commission": "پورسانت نمایندگی",
+    "service_refund": "بازگشت هزینه سرویس حذف‌شده (ادمین)",
+    "admin_gift_all": "هدیه شارژ همگانی (ادمین)",
+    "start_gift": "هدیهٔ خوش‌آمدگویی (ثبت‌نام)",
+    "admin_gift_all_reverse": "برگشت هدیه شارژ همگانی (ادمین)",
+    "gift_expired": "انقضای اعتبار هدیه",
 }
+# گروه‌بندی دلایل برای «منشأ موجودی»: (عنوان، ایموجی، دلایل)
+WL_GROUPS = [
+    ("deposit", "💵", "واریز واقعی (شارژ تأییدشده)", ("charge_confirmed",)),
+    ("refund", "↩️", "بازگشت وجه (سفارش ردشده / سرویس حذف‌شده)", ("refund_rejected", "service_refund")),
+    ("bonus", "🎁", "بونوس شارژ", ("charge_bonus",)),
+    ("referral", "👥", "دعوت و پورسانت", ("referral_reward", "invitee_reward", "agent_commission")),
+    ("gift", "🎉", "هدیه، قرعه، جبران و باشگاه", ("gift_code", "lottery", "delay_compensation", "comp_reverse", "club_redeem", "admin_gift_all", "admin_gift_all_reverse", "start_gift", "gift_expired")),
+    ("transfer", "🔁", "انتقال بین کاربران", ("transfer_in", "transfer_out")),
+    ("manual", "🛠", "تغییر دستی ادمین/اصلاح مبنا", ("admin_adjust", ADJ_STAT, "baseline_fix")),
+    ("spend", "🛒", "خرید (سرویس/افزونه/کد هدیه)", ("wallet_purchase", "wallet_addon", "gift_buy")),
+]
+WL_REAL_GROUPS = ("deposit", "refund")
+WL_FREE_GROUPS = ("bonus", "referral", "gift")
+
+
+def ledger_origin_summary(uid):
+    """خلاصهٔ منشأ موجودی: جمع ورودی/خروجی هر گروه از کل دفتر کل کاربر."""
+    sums = {}
+    with SessionLocal() as s:
+        for reason, pos, neg, n in (
+            s.query(
+                WalletTx.reason,
+                func.coalesce(func.sum(case((WalletTx.delta > 0, WalletTx.delta), else_=0)), 0),
+                func.coalesce(func.sum(case((WalletTx.delta < 0, -WalletTx.delta), else_=0)), 0),
+                func.count(WalletTx.id),
+            ).filter(WalletTx.user_id == uid).group_by(WalletTx.reason).all()
+        ):
+            sums[reason] = (int(pos or 0), int(neg or 0), int(n or 0))
+    if not sums:
+        return ""
+    known = set()
+    lines, real_in, free_in, out_total = [], 0, 0, 0
+    for key, emo, title, reasons in WL_GROUPS:
+        pos = sum(sums.get(r, (0, 0, 0))[0] for r in reasons)
+        neg = sum(sums.get(r, (0, 0, 0))[1] for r in reasons)
+        known.update(reasons)
+        if not pos and not neg:
+            continue
+        if key in WL_REAL_GROUPS:
+            real_in += pos
+        elif key in WL_FREE_GROUPS:
+            free_in += pos
+        out_total += neg
+        parts = []
+        if pos:
+            parts.append(f"➕ {pos:,}")
+        if neg:
+            parts.append(f"➖ {neg:,}")
+        lines.append(f"{emo} {title}: " + " | ".join(parts))
+    other_pos = sum(v[0] for r, v in sums.items() if r not in known)
+    other_neg = sum(v[1] for r, v in sums.items() if r not in known)
+    if other_pos or other_neg:
+        lines.append(f"❔ سایر: ➕ {other_pos:,} | ➖ {other_neg:,}")
+    out = "📊 <b>منشأ موجودی (از کل دفتر):</b>\n" + "\n".join(lines) + "\n"
+    out += f"\n💵 پول واقعی واردشده: {real_in:,}\n🎁 اعتبار رایگان دریافتی: {free_in:,}\n🛒 جمع خروجی‌ها: {out_total:,}\n"
+    out += (
+        "ℹ️ شارژهای قدیمی (قبل از جداسازی) بونوس را داخل «واریز واقعی» دارند. "
+        "امتیاز چک‌این روزانه فقط امتیاز باشگاه است و به موجودی نمی‌آید؛ فقط با «تبدیل امتیاز» اعتبار می‌شود.\n\n"
+    )
+    return out
 
 
 def reconcile_ledger():
@@ -14091,6 +20243,11 @@ def ledger_view(uid, limit=15):
             for t in s.query(WalletTx).filter(WalletTx.user_id == uid).order_by(WalletTx.id.desc()).limit(limit).all()
         ]
     out = f"📒 <b>دفتر کل کیف پول</b> <code>{uid}</code>\n💳 موجودی فعلی: {bal:,} تومان\n\n"
+    try:
+        out += ledger_origin_summary(uid)
+    except Exception as e:  # noqa: BLE001
+        logging.warning("ledger origin summary failed: %s", e)
+    out += f"🧾 <b>آخرین {limit} ردیف:</b>\n"
     if not rows:
         out += "هنوز ردیفی ثبت نشده."
     for iso, reason, delta, before, after, ref, by in rows:
@@ -14219,10 +20376,16 @@ async def v3_lottery_preview(call: types.CallbackQuery):
 @dp.callback_query(F.data.regexp(r"^v3_(lotgo|lotf)_(ref|act)$"), MainAdmin())
 async def v3_lottery_run(call: types.CallbackQuery):
     kind = call.data.split("_")[2]
+    lot_key = _lot_key(kind)
+    if call.data.startswith(CB.LOT_GO) and get_setting(lot_key) == "1":
+        await call.answer("برای این ماه قبلاً انجام شده است.", show_alert=True)
+        return
+    set_setting(lot_key, "1")  # قبل از اولین await؛ کلیک دوم همین‌جا رد می‌شود
     prize, n = get_int("lottery_prize"), max(1, get_int("lottery_winners"))
     pool = await asyncio.to_thread(lottery_candidates, kind)
     winners = weighted_sample(pool, n)
     if not winners or prize <= 0:
+        set_setting(lot_key, "")
         await call.answer("برنده‌ای انتخاب نشد.", show_alert=True)
         return
     names = {}
@@ -14630,10 +20793,374 @@ async def _backup_channel_after_save(bot, message, value):
     await message.answer(report if ok else "⚠️ " + report)
 
 
+# ---------------------------------------------------------------------------
+# تشخیص کاربرانی که ربات را بلاک کرده‌اند یا کانال تعریف‌شده را ترک کرده‌اند
+# ---------------------------------------------------------------------------
+def _record_bot_block_state(uid, status):
+    """status جدید ربات در چت خصوصی: kicked = بلاک، member = استارت/آنبلاک."""
+    try:
+        with SessionLocal() as s:
+            u = s.get(User, uid)
+            if u is None:
+                return
+            if status in ("kicked", "left"):
+                if not u.blocked:
+                    u.blocked = True
+                    u.blocked_iso = iso_now_minute()
+                    s.commit()
+            elif status == "member" and u.blocked:
+                u.blocked = False
+                s.commit()
+    except Exception as e:  # noqa: BLE001
+        logging.warning("record block state failed: %s", e)
+
+
+def watched_channel_ref():
+    """کانال تعریف‌شده در ربات: اول عضویت اجباری، بعد کانال پست خودکار."""
+    for key in ("force_join_channel", "post_channel"):
+        raw = (get_setting(key) or "").strip()
+        if raw:
+            try:
+                return chat_ref(raw)
+            except ValueError:
+                continue
+    return None
+
+
+def _status_is_in_channel(member):
+    return member.status in ("member", "administrator", "creator") or (
+        member.status == "restricted" and bool(getattr(member, "is_member", False))
+    )
+
+
+def _set_left_channel(uid, left, tg_user=None):
+    try:
+        with SessionLocal() as s:
+            u = s.get(User, uid)
+            if u is None:
+                # هرگز ربات را استارت نکرده: فقط برای آمار ثبت/حذف می‌شود
+                row = s.get(ChannelLeaver, uid)
+                if left and row is None:
+                    s.add(ChannelLeaver(
+                        user_id=uid,
+                        username=getattr(tg_user, "username", None),
+                        first_name=getattr(tg_user, "first_name", None),
+                        left_iso=iso_now_minute(),
+                    ))
+                    s.commit()
+                elif not left and row is not None:
+                    s.delete(row)
+                    s.commit()
+                return
+            if bool(u.left_channel) != bool(left):
+                u.left_channel = bool(left)
+                u.left_channel_iso = iso_now_minute() if left else None
+                s.commit()
+    except Exception as e:  # noqa: BLE001
+        logging.warning("set left_channel failed: %s", e)
+
+
+def _mark_joined(uid, clear_left=True):
+    """ثبت می‌کند که کاربر دست‌کم یک‌بار عضو کانال بوده (و اگر عضو است، پرچم «ترک کرده» را برمی‌دارد)."""
+    try:
+        with SessionLocal() as s:
+            u = s.get(User, uid)
+            if u is None:
+                return
+            changed = False
+            if not u.joined_channel:
+                u.joined_channel = True
+                changed = True
+            if clear_left and u.left_channel:
+                u.left_channel = False
+                u.left_channel_iso = None
+                changed = True
+            if changed:
+                s.commit()
+    except Exception as e:  # noqa: BLE001
+        logging.warning("mark joined failed: %s", e)
+
+
+def _record_channel_join(tg_user, left, was_in, invite=None):
+    """ورود/خروج کانال را برای لیست «تازه‌واردها» ثبت می‌کند."""
+    try:
+        if getattr(tg_user, "is_bot", False):
+            return
+        with SessionLocal() as s:
+            row = s.get(ChannelJoin, tg_user.id)
+            if left:
+                if row is not None and row.active:
+                    row.active = False
+                    s.commit()
+                return
+            if was_in and row is not None:
+                return  # فقط تغییر وضعیت (مثلاً ادمین شدن)؛ ورود جدید نیست
+            if row is None:
+                row = ChannelJoin(user_id=tg_user.id)
+                s.add(row)
+            row.username = getattr(tg_user, "username", None)
+            row.first_name = getattr(tg_user, "first_name", None)
+            row.joined_iso = iso_now_minute()
+            row.active = True
+            row.invite_name = (getattr(invite, "name", None) or "") if invite else None
+            row.invite_link = getattr(invite, "invite_link", None) if invite else None
+            s.commit()
+    except Exception as e:  # noqa: BLE001
+        logging.warning("record channel join failed: %s", e)
+
+
+@dp.chat_member()
+async def v3_channel_member_update(event: types.ChatMemberUpdated):
+    """آپدیت لحظه‌ای عضویت در کانال (ربات باید ادمین کانال باشد)."""
+    try:
+        ref = watched_channel_ref()
+        if ref is None or event.chat.type != "channel":
+            return
+        if isinstance(ref, int):
+            same = event.chat.id == ref
+        else:
+            same = (event.chat.username or "").lower() == ref[1:].lower()
+        if not same:
+            return
+        uid = event.new_chat_member.user.id
+        left = not _status_is_in_channel(event.new_chat_member)
+        was_in = _status_is_in_channel(event.old_chat_member)
+        _record_channel_join(event.new_chat_member.user, left=left, was_in=was_in, invite=getattr(event, "invite_link", None))
+        if (not left) or was_in:  # الان عضو شده یا تا همین الان عضو بوده
+            _mark_joined(uid, clear_left=False)
+        _set_left_channel(uid, left, event.new_chat_member.user)
+        _join_cache.pop(uid, None)
+        if left:
+            _joined_seen.discard(uid)  # اگر دوباره عضو شد، بررسی بعدی پرچم را درست کند
+        if left and was_in and get_bool("leave_msg_on"):
+            spawn(send_leave_message(event.bot, uid))
+    except Exception as e:  # noqa: BLE001
+        logging.warning("chat_member handler failed: %s", e)
+
+
+def _leave_markup():
+    label = (get_setting("leave_msg_btn") or "").strip()
+    url = join_channel_url()
+    if not label or not url:
+        return None
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=label, url=url)]])
+
+
+async def send_leave_message(bot, uid):
+    """پیام خصوصی از طرف ربات (کانال نمی‌تواند پیوی بفرستد). برای بلاک‌کرده‌ها ممکن نیست."""
+    with SessionLocal() as s:
+        u = s.get(User, uid)
+        if u is None or u.blocked or u.is_banned:
+            return False
+    text_ = esc((get_setting("leave_msg_text") or "").strip() or DEFAULTS["leave_msg_text"])
+    return await gsend(bot, uid, text_, _leave_markup())
+
+
+async def send_leave_bulk(bot, admin_id):
+    with SessionLocal() as s:
+        ids = [r[0] for r in s.query(User.user_id).filter(
+            User.left_channel.is_(True), User.blocked.isnot(True), User.is_banned.isnot(True)).all()]
+    ok = 0
+    for uid in ids:
+        if await send_leave_message(bot, uid):
+            ok += 1
+        await asyncio.sleep(0.05)
+    try:
+        await bot.send_message(admin_id, f"✅ پیام به ترک‌کنندگان کانال: {ok} از {len(ids)} ارسال شد.")
+    except Exception as e:  # noqa: BLE001
+        logging.info("admin summary message failed: %s", e)
+
+
+_member_scan = {"running": False, "done": 0, "total": 0, "left": 0, "err": 0, "ts": 0.0}
+
+
+async def run_membership_scan(bot):
+    """همهٔ کاربران را با get_chat_member بررسی می‌کند (با کنترل سرعت)."""
+    st = _member_scan
+    ref = watched_channel_ref()
+    if ref is None or st["running"]:
+        return
+    with SessionLocal() as s:
+        ids = [r[0] for r in s.query(User.user_id).filter(User.is_banned.isnot(True)).all()]
+    st.update(running=True, done=0, total=len(ids), left=0, err=0, ts=time.time())
+    try:
+        for uid in ids:
+            try:
+                m = await bot.get_chat_member(chat_id=ref, user_id=uid)
+                left = not _status_is_in_channel(m)
+                if not left:
+                    _mark_joined(uid)
+                _set_left_channel(uid, left)
+                if left:
+                    st["left"] += 1
+            except TelegramRetryAfter as e:
+                await asyncio.sleep(e.retry_after + 1)
+            except TelegramForbiddenError as e:
+                logging.warning("membership scan aborted (ربات ادمین کانال نیست): %s", e)
+                st["err"] += 1
+                break
+            except Exception:  # noqa: BLE001
+                st["err"] += 1
+            st["done"] += 1
+            await asyncio.sleep(0.06)
+    finally:
+        st["running"] = False
+        st["ts"] = time.time()
+
+
+def _leavers_counts():
+    with SessionLocal() as s:
+        total = s.query(User).count()
+        blocked = s.query(User).filter(User.blocked.is_(True)).count()
+        left = s.query(User).filter(User.left_channel.is_(True)).count()
+        both = s.query(User).filter(User.blocked.is_(True), User.left_channel.is_(True)).count()
+    return total, blocked, left, both
+
+
+def _never_started_leavers():
+    with SessionLocal() as s:
+        return s.query(ChannelLeaver).count()
+
+
+def _leavers_text():
+    total, blocked, left, both = _leavers_counts()
+    ref = watched_channel_ref()
+    st = _member_scan
+    lines = [
+        "🚪 <b>گزارش خروج کاربران</b>",
+        "",
+        f"👥 کل کاربران: <b>{total}</b>",
+        f"🚫 ربات را بلاک کرده‌اند: <b>{blocked}</b>",
+        f"📢 کانال را ترک کرده‌اند: <b>{left}</b>",
+        f"⛔️ هر دو: <b>{both}</b>",
+        f"👻 ترک‌کرده‌ها بدون استارت ربات (پیام‌دادن ممکن نیست): <b>{_never_started_leavers()}</b>",
+        "",
+        f"کانال پایش‌شده: <code>{esc(str(ref)) if ref else 'تنظیم نشده'}</code>",
+    ]
+    if st["running"]:
+        lines.append(f"⏳ اسکن در حال انجام: {st['done']}/{st['total']}")
+    elif st["ts"]:
+        lines.append(f"✅ آخرین اسکن: {st['done']}/{st['total']} (خطا: {st['err']})")
+    lines.append("\nℹ️ بلاک‌شدن و ترک کانال از این به بعد لحظه‌ای ثبت می‌شود؛ برای کاربران قبلی «اسکن» را بزنید.")
+    return "\n".join(lines)
+
+
+def _leavers_markup():
+    b = InlineKeyboardButton
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [b(text="🔄 اسکن عضویت کانال", callback_data="lv_scan"), b(text="♻️ بروزرسانی", callback_data="lv_home")],
+            [b(text="✉️ پیام به ترک‌کنندگان کانال", callback_data="lv_send_ask")],
+            [b(text="🚫 لیست بلاک‌کرده‌ها", callback_data="lv_list_blocked"), b(text="📢 لیست ترک‌کرده‌ها", callback_data="lv_list_left")],
+            [b(text="👻 بدون استارت ربات", callback_data="lv_list_ghost")],
+            [b(text="⬅️ بازگشت", callback_data="admin_home")],
+        ]
+    )
+
+
+@dp.callback_query(F.data == "lv_home", Perm("users"))
+async def lv_home(call: types.CallbackQuery):
+    await call.answer()
+    lv_clear_origin(call.from_user.id)
+    await edit_or_send(call, _leavers_text(), _leavers_markup())
+
+
+@dp.callback_query(F.data == "lv_scan", Perm("users"))
+async def lv_scan(call: types.CallbackQuery):
+    if watched_channel_ref() is None:
+        await call.answer("هیچ کانالی در تنظیمات تعریف نشده.", show_alert=True)
+        return
+    if _member_scan["running"]:
+        await call.answer("اسکن در حال انجام است.", show_alert=True)
+        return
+    await call.answer("اسکن شروع شد؛ چند دقیقه بعد بروزرسانی کنید.", show_alert=True)
+    spawn(run_membership_scan(call.bot))
+    await edit_or_send(call, _leavers_text(), _leavers_markup())
+
+
+@dp.callback_query(F.data == "lv_send_ask", Perm("users"))
+async def lv_send_ask(call: types.CallbackQuery):
+    await call.answer()
+    with SessionLocal() as s:
+        n = s.query(User).filter(User.left_channel.is_(True), User.blocked.isnot(True), User.is_banned.isnot(True)).count()
+    b = InlineKeyboardButton
+    text_ = (
+        f"✉️ پیام زیر برای <b>{n}</b> کاربرِ ترک‌کنندهٔ کانال (که ربات را بلاک نکرده‌اند) ارسال می‌شود:\n\n"
+        + esc((get_setting("leave_msg_text") or "").strip() or DEFAULTS["leave_msg_text"])
+        + "\n\nمتن را از «تنظیمات ← عضویت اجباری کانال» تغییر دهید."
+    )
+    await edit_or_send(call, text_, InlineKeyboardMarkup(inline_keyboard=[
+        [b(text="✅ ارسال", callback_data="lv_send_go"), b(text="❌ لغو", callback_data="lv_home")]]))
+
+
+@dp.callback_query(F.data == "lv_send_go", Perm("users"))
+async def lv_send_go(call: types.CallbackQuery):
+    await call.answer("ارسال شروع شد…", show_alert=True)
+    spawn(send_leave_bulk(call.bot, call.from_user.id))
+    await edit_or_send(call, _leavers_text(), _leavers_markup())
+
+
+@dp.callback_query(F.data.regexp(r"^lvu_[bl]_\d+$"), Perm("users"))
+async def lv_open_user(call: types.CallbackQuery):
+    """پنل کاربر از لیست خروج‌ها؛ دکمهٔ بازگشت به همان لیست برمی‌گردد."""
+    await call.answer()
+    _, kind, uid = call.data.split("_")
+    back = "lv_list_blocked" if kind == "b" else "lv_list_left"
+    _lv_origin[call.from_user.id] = (int(uid), back, time.time())
+    await _render_user_management(call, int(uid), back=back)
+
+
+@dp.callback_query(F.data == "lv_list_ghost", Perm("users"))
+async def lv_list_ghost(call: types.CallbackQuery):
+    await call.answer()
+    with SessionLocal() as s:
+        rows = s.query(ChannelLeaver).order_by(ChannelLeaver.left_iso.desc()).limit(40).all()
+        data = [(r.user_id, r.first_name, r.username, r.left_iso) for r in rows]
+    out = ["<b>👻 ترک‌کرده‌ها بدون استارت ربات</b> (۴۰ مورد اخیر؛ پنل خرید ندارند)\n"]
+    for uid, fn, un, ts in data:
+        out.append(f"• <a href=\"tg://user?id={uid}\">{esc(fn or str(uid))}</a>" + (f" @{esc(un)}" if un else "") + f" <code>{uid}</code>" + (f" — {esc(ts)}" if ts else ""))
+    if not data:
+        out.append("موردی ثبت نشده است.")
+    b = InlineKeyboardButton
+    await edit_or_send(call, "\n".join(out), InlineKeyboardMarkup(inline_keyboard=[[b(text="⬅️ بازگشت", callback_data="lv_home")]]))
+
+
+@dp.callback_query(F.data.in_({"lv_list_blocked", "lv_list_left"}), Perm("users"))
+async def lv_list(call: types.CallbackQuery):
+    await call.answer()
+    blocked = call.data == "lv_list_blocked"
+    col, iso = (User.blocked, User.blocked_iso) if blocked else (User.left_channel, User.left_channel_iso)
+    with SessionLocal() as s:
+        rows = s.query(User).filter(col.is_(True)).order_by(iso.desc()).limit(40).all()
+        data = [(u.user_id, u.first_name, u.username, getattr(u, "blocked_iso" if blocked else "left_channel_iso")) for u in rows]
+    title = "🚫 بلاک‌کرده‌های ربات" if blocked else "📢 ترک‌کرده‌های کانال"
+    out = [f"<b>{title}</b> (۴۰ مورد اخیر)\n"]
+    b = InlineKeyboardButton
+    kb = []
+    for uid, fn, un, ts in data:
+        out.append(f"• {esc(fn or str(uid))}" + (f" @{esc(un)}" if un else "") + f" <code>{uid}</code>" + (f" — {esc(ts)}" if ts else ""))
+        label = f"👤 {(fn or un or str(uid))[:24]}" + (f" · {ts[5:10]}" if ts else "")
+        kb.append([b(text=label, callback_data=f"lvu_{'b' if blocked else 'l'}_{uid}")])
+    if not data:
+        out.append("موردی ثبت نشده است.")
+    else:
+        out.append("\nروی هر کاربر بزنید تا پنل مدیریت و خریدهایش باز شود.")
+    kb.append([b(text="⬅️ بازگشت", callback_data="lv_home")])
+    await edit_or_send(call, "\n".join(out), InlineKeyboardMarkup(inline_keyboard=kb))
+
+
+@dp.message(Command("leavers"), Perm("users"))
+async def lv_cmd(message: types.Message):
+    await message.answer(_leavers_text(), reply_markup=_leavers_markup())
+
+
 @dp.my_chat_member()
 async def v3_bot_chat_member(event: types.ChatMemberUpdated):
     """وقتی ادمین اصلی ربات را در کانالی ادمین می‌کند، ثبت آن به‌عنوان کانال بکاپ پیشنهاد می‌شود."""
     try:
+        if event.chat.type == "private":
+            _record_bot_block_state(event.chat.id, event.new_chat_member.status)
+            return
         if event.chat.type != "channel":
             return
         if event.new_chat_member.status != "administrator" or event.old_chat_member.status == "administrator":
@@ -15005,6 +21532,8 @@ def ap_next_post():
 
 
 def ap_markup(kind):
+    if footer_on():
+        return None
     label = (get_setting("ap_btn_text") or "").strip() or AP_BTN_DEFAULT.get(kind, "🚀 استارت ربات")
     url = f"https://t.me/{BOT_USERNAME}?start=src_chpost"
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=label[:60], url=url)]])
@@ -15031,6 +21560,7 @@ def _ap_plain_len(text_):
 
 async def ap_send(bot, chat_id, text_, markup=None, photo=None):
     """پست را می‌فرستد؛ اگر عکس دارد، متن کوتاه به‌صورت کپشن و متن بلند در پیام جداگانه زیر عکس می‌آید."""
+    text_ += channel_footer()
     if photo:
         if _ap_plain_len(text_) <= AP_CAPTION_MAX:
             await bot.send_photo(chat_id=chat_id, photo=photo, caption=text_, reply_markup=markup)
@@ -15502,12 +22032,1049 @@ async def ap_add_kind_cb(call: types.CallbackQuery, state: FSMContext):
     await edit_or_send(call, "✅ پست اضافه شد و روشن است.\n\n" + out, markup)
 
 
+# ---------------------------------------------------------------------------
+# ابزار ادمین: بازارسال رسیدهای در انتظار + پیام عذرخواهی به کاربران آسیب‌دیده
+# ---------------------------------------------------------------------------
+def _user_line(s, uid):
+    u = s.get(User, uid)
+    name = ""
+    if u is not None:
+        name = (u.first_name or "") + (f" @{u.username}" if u.username else "")
+    return f"{esc(name.strip()) or 'کاربر'} (<code>{uid}</code>)"
+
+
+async def _pending_receipts_send(target: types.Message, days: int, offset: int = 0):
+    """درخواست‌های بی‌پاسخِ دارای رسید را با عکس برای ادمین (همان چت) می‌فرستد."""
+    days = max(1, min(days, 90))
+    cutoff = (now_naive() - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M")
+    PAGE = 40
+    with SessionLocal() as s:
+        q = (
+            s.query(Request)
+            .filter(Request.status == "unanswered", Request.receipt_file_id.isnot(None))
+            .filter(or_(Request.created_iso.is_(None), Request.created_iso >= cutoff))
+            .order_by(Request.id.asc())
+        )
+        total = q.count()
+        rows = q.offset(offset).limit(PAGE).all()
+        items = []
+        for r in rows:
+            cap = (
+                f"📌 <b>درخواست در انتظار #{r.id}</b> ({esc(TYPE_LABELS.get(r.req_type, r.req_type or ''))})\n"
+                f"👤 {_user_line(s, r.user_id)}\n"
+                f"📦 {esc(r.plan_name or '-')}\n"
+                f"💰 {(r.price or 0):,} تومان"
+                + (f"\n💳 مبلغ واریزی دقیق: <b>{r.pay_amount:,}</b>" if r.pay_amount and r.pay_amount != r.price else "")
+                + f"\n⏱ {esc(r.created_at or '-')}"
+            )
+            items.append((r.id, r.receipt_file_id, cap))
+    b = InlineKeyboardButton
+    back = [b(text="🔙 منوی رسیدها", callback_data="rcp_home")]
+    if not items:
+        await target.answer(
+            f"✅ در {days} روز اخیر درخواست بی‌پاسخِ دارای رسید پیدا نشد.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[back])
+        )
+        return
+    await target.answer(f"📬 {total} درخواست بی‌پاسخ با رسید (نمایش {offset + 1} تا {offset + len(items)})؛ در حال ارسال…")
+    sent = failed = 0
+    for rid, fid, cap in items:
+        ok = await _staff_send_one(target.bot, target.chat.id, cap, admin_request_markup(rid), fid)
+        sent += 1 if ok else 0
+        failed += 0 if ok else 1
+        await asyncio.sleep(0.5)
+    rows_kb = []
+    if total > offset + PAGE:
+        rows_kb.append([b(text=f"➡️ {min(PAGE, total - offset - PAGE)} مورد بعدی", callback_data=f"rcp_pend_{days}_{offset + PAGE}")])
+    rows_kb.append(back)
+    await target.answer(
+        f"✅ {sent} مورد ارسال شد" + (f"، {failed} مورد ناموفق" if failed else ""),
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows_kb),
+    )
+
+
+@dp.message(Command("pendingreceipts"), Staff())
+async def pending_receipts_cmd(message: types.Message, command: CommandObject):
+    """استفاده: /pendingreceipts [روز=۷] [شروع=۰]"""
+    parts = (command.args or "").split()
+    days = int(parts[0]) if parts and parts[0].isdigit() else 7
+    offset = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+    await _pending_receipts_send(message, days, offset)
+
+
+APOLOGY_TEXT = (
+    "سلام 🌱\n"
+    "اگه در چند روز گذشته برای خرید یا شارژ، عکس رسید پرداخت فرستادی و جوابی نگرفتی، "
+    "به‌خاطر یه مشکل فنی از طرف ما بوده و بابتش واقعاً عذر می‌خوام 🙏\n\n"
+    "لطفاً همین‌جا یک‌بار دیگه عکس رسیدت رو بفرست (یا از «🛒 خرید سرویس» سفارش رو دوباره بزن). "
+    "رسید مستقیم برای پشتیبانی می‌رسه و سریع بررسی می‌شه."
+)
+_APOLOGY_RUNNING = {"v": False}
+
+
+def _apology_candidates(days):
+    cutoff_date = (today_iran() - timedelta(days=days)).isoformat()
+    with SessionLocal() as s:
+        reached = {
+            uid
+            for (uid,) in s.query(GrowthLog.user_id)
+            .filter(GrowthLog.created_iso >= cutoff_date)
+            .filter(or_(GrowthLog.kind == "orphan_receipt", (GrowthLog.kind == "fstep") & GrowthLog.ref.like("pay:%")))
+            .all()
+        }
+        if not reached:
+            return []
+        requested = {
+            uid
+            for (uid,) in s.query(Request.user_id)
+            .filter(Request.created_iso >= cutoff_date, Request.status != "rejected")
+            .all()
+        }
+        already = {
+            uid for (uid,) in s.query(GrowthLog.user_id).filter(GrowthLog.kind == "rapology", GrowthLog.created_iso >= cutoff_date).all()
+        }
+        ids = [u for u in reached if u not in requested and u not in already and not is_staff(u)]
+        if not ids:
+            return []
+        ok = []
+        for u in s.query(User).filter(User.user_id.in_(ids)).all():
+            if not u.blocked and not u.is_banned:
+                ok.append(u.user_id)
+        return ok
+
+
+async def _apology_preview(message: types.Message, days: int):
+    """پیش‌نمایش لیست کاربرانی که به صفحهٔ واریز رسیده‌اند ولی درخواستی ثبت نکرده‌اند + تأیید ارسال."""
+    days = max(1, min(days, 30))
+    ids = await asyncio.to_thread(_apology_candidates, days)
+    if not ids:
+        await message.answer(
+            f"✅ در {days} روز اخیر کاربر مشکوکی (رسیدِ بی‌ثبت) پیدا نشد.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 منوی رسیدها", callback_data="rcp_home")]]),
+        )
+        return
+    with SessionLocal() as s:
+        preview = "\n".join("• " + _user_line(s, u) for u in ids[:10])
+    b = InlineKeyboardButton
+    await message.answer(
+        f"📣 <b>{len(ids)} کاربر</b> در {days} روز اخیر به صفحهٔ واریز رسیده (یا عکسی بدون سفارش فرستاده) ولی درخواستی ثبت نکرده‌اند.\n"
+        f"⚠️ بعضی‌شان ممکن است فقط سر زده باشند و نخریده باشند.\n\n{preview}"
+        + ("\n…" if len(ids) > 10 else "")
+        + f"\n\n<b>متن پیام:</b>\n{APOLOGY_TEXT}",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [b(text=f"✅ ارسال به {len(ids)} نفر", callback_data=f"rapo_go_{days}")],
+                [b(text="❌ انصراف", callback_data="rapo_no")],
+            ]
+        ),
+    )
+
+
+@dp.message(Command("receiptapology"), MainAdmin())
+async def receipt_apology_cmd(message: types.Message, command: CommandObject):
+    """استفاده: /receiptapology [روز=۳]"""
+    days = int(command.args.strip()) if command.args and command.args.strip().isdigit() else 3
+    await _apology_preview(message, days)
+
+
+@dp.callback_query(F.data == "rapo_no", MainAdmin())
+async def receipt_apology_cancel(call: types.CallbackQuery):
+    await call.answer("لغو شد")
+    try:
+        await call.message.edit_reply_markup(reply_markup=None)
+    except Exception as _err:  # noqa: BLE001
+        logging.warning("silenced error in receipt_apology_cancel (line 17064): %s", _err)
+
+
+async def _run_apologies(bot, ids, admin_id):
+    sent = blocked = failed = 0
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🛒 خرید سرویس", callback_data="main_buy")]])
+    try:
+        for i, uid in enumerate(ids, 1):
+            try:
+                await bot.send_message(uid, APOLOGY_TEXT, reply_markup=kb)
+                sent += 1
+                with SessionLocal() as s:
+                    glog_add(s, uid, "rapology", "1")
+                    s.commit()
+            except TelegramForbiddenError:
+                blocked += 1
+                try:
+                    with SessionLocal() as s:
+                        u = s.get(User, uid)
+                        if u is not None:
+                            u.blocked = True
+                            s.commit()
+                except Exception as _err:  # noqa: BLE001
+                    logging.warning("silenced error in _run_apologies (line 17087): %s", _err)
+            except TelegramRetryAfter as e:
+                await asyncio.sleep(min(30, float(getattr(e, "retry_after", 3) or 3)))
+                failed += 1
+            except Exception as e:  # noqa: BLE001
+                failed += 1
+                logging.warning("apology to %s failed: %s", uid, e)
+            await asyncio.sleep(0.1)
+    finally:
+        _APOLOGY_RUNNING["v"] = False
+    try:
+        await bot.send_message(
+            admin_id, f"📣 پیام عذرخواهی تمام شد.\n✅ ارسال‌شده: {sent}\n🚫 ربات را بلاک کرده: {blocked}\n❌ ناموفق: {failed}"
+        )
+    except Exception as _err:  # noqa: BLE001
+        logging.debug("silenced error in _run_apologies (line 17102): %s", _err)
+
+
+@dp.callback_query(F.data.startswith("rapo_go_"), MainAdmin())
+async def receipt_apology_go(call: types.CallbackQuery):
+    if _APOLOGY_RUNNING["v"]:
+        await call.answer("ارسال قبلی هنوز در حال انجام است.", show_alert=True)
+        return
+    days = int(call.data.rsplit("_", 1)[1])
+    ids = await asyncio.to_thread(_apology_candidates, days)  # بازمحاسبه تا تکراری/ثبت‌شده‌ها حذف شوند
+    try:
+        await call.message.edit_reply_markup(reply_markup=None)
+    except Exception as _err:  # noqa: BLE001
+        logging.warning("silenced error in receipt_apology_go (line 17115): %s", _err)
+    if not ids:
+        await call.answer("کسی برای ارسال نمانده.", show_alert=True)
+        return
+    _APOLOGY_RUNNING["v"] = True
+    await call.answer(f"ارسال به {len(ids)} نفر شروع شد")
+    spawn(_run_apologies(call.bot, ids, call.from_user.id))
+
+
+@dp.callback_query(F.data == "rcp_home", Staff())
+async def rcp_home_callback(call: types.CallbackQuery, state: FSMContext):
+    await call.answer()
+    await state.clear()
+    b = InlineKeyboardButton
+    rows = [
+        [b(text="📬 رسیدهای در انتظار (۳ روز)", callback_data="rcp_pend_3_0")],
+        [b(text="📬 رسیدهای در انتظار (۷ روز)", callback_data="rcp_pend_7_0")],
+        [b(text="📬 رسیدهای در انتظار (۳۰ روز)", callback_data="rcp_pend_30_0")],
+    ]
+    text_ = (
+        "📬 <b>بازارسال رسیدها</b>\n"
+        "همهٔ درخواست‌های بی‌پاسخِ دارای رسید دوباره با عکس برایت فرستاده می‌شود تا هیچ رسیدی جا نماند."
+    )
+    if is_main(call.from_user.id):
+        rows += [
+            [b(text="📣 عذرخواهی از کاربران (۳ روز)", callback_data="rcp_apo_3")],
+            [b(text="📣 عذرخواهی از کاربران (۷ روز)", callback_data="rcp_apo_7")],
+        ]
+        text_ += "\n📣 عذرخواهی: به کاربرانی که به صفحهٔ واریز رسیده‌اند ولی درخواستی ثبت نکرده‌اند پیام می‌دهد (اول پیش‌نمایش و تأیید)."
+    rows.append([b(text="🔙 بازگشت به پنل", callback_data="admin_home")])
+    await edit_or_send(call, text_, InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@dp.callback_query(F.data.startswith("rcp_pend_"), Staff())
+async def rcp_pend_callback(call: types.CallbackQuery):
+    parts = call.data.split("_")  # rcp_pend_<days>_<offset>
+    try:
+        days = int(parts[2])
+        offset = int(parts[3]) if len(parts) > 3 else 0
+    except (ValueError, IndexError):
+        await call.answer("دادهٔ نامعتبر", show_alert=True)
+        return
+    await call.answer("در حال ارسال…")
+    await _pending_receipts_send(call.message, days, offset)
+
+
+@dp.callback_query(F.data.startswith("rcp_apo_"), MainAdmin())
+async def rcp_apo_callback(call: types.CallbackQuery):
+    try:
+        days = int(call.data.rsplit("_", 1)[1])
+    except ValueError:
+        await call.answer("دادهٔ نامعتبر", show_alert=True)
+        return
+    await call.answer()
+    await _apology_preview(call.message, days)
+
+
+def _ai_receipt_context(uid):
+    """True اگر کاربر احتمالاً در حال پرداخت است (عکسِ او باید رسید حساب شود، نه ادیت AI)."""
+    try:
+        from datetime import timedelta
+        now = now_iran()
+        c6 = (now - timedelta(hours=6)).strftime("%Y-%m-%dT%H:%M")
+        c3 = (now - timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M")
+        with SessionLocal() as s:
+            if s.query(Request.id).filter(
+                Request.user_id == uid, Request.status == "unanswered", Request.created_iso >= c6
+            ).first():
+                return True
+            if s.query(CartEvent.id).filter(
+                CartEvent.user_id == uid, CartEvent.stage < 2, CartEvent.created_iso >= c3
+            ).first():
+                return True
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
+@dp.message(IMG_RECEIPT)
+async def orphan_receipt(message: types.Message, state: FSMContext):
+    """آخرین سد دفاعی: هر عکس/فایل تصویری که هیچ هندلر دیگری نگرفت (بدون state یا در state نامرتبط)."""
+    # عکسِ دارای کپشن، وقتی ادیت عکس AI فعال است و کاربر مجاز است، به هندلر AI برسد
+    if (
+        message.photo
+        and (message.caption or "").strip()
+        and await state.get_state() is None
+        and get_bool("ai_on")
+        and get_bool("ai_img_on")
+        and _ai_gate(message.from_user.id)[0]
+        and not _ai_receipt_context(message.from_user.id)
+    ):
+        raise SkipHandler()
+    await handle_stateless_receipt(message)
+
+
+# ---------------------------------------------------------------------------
+# لاگ خطاها در پنل ادمین
+# فقط در حافظه نگه‌داری می‌شود (بدون دیتابیس، دیسک یا شبکه)؛ مصرف عملاً صفر است.
+# با ری‌استارت/دیپلوی پاک می‌شود. حداکثر ERRLOG_MAX مورد (پیش‌فرض ۲۰۰).
+# ---------------------------------------------------------------------------
+import collections  # noqa: E402
+
+ERRLOG_MAX = int(os.environ.get("ERRLOG_MAX", "200"))
+
+
+class ErrorRingHandler(logging.Handler):
+    """آخرین WARNING/ERRORها را در یک صف حلقوی کوچک نگه می‌دارد. خودش هرگز لاگ نمی‌نویسد."""
+
+    def __init__(self, maxlen=200):
+        super().__init__(level=logging.WARNING)
+        self.buf = collections.deque(maxlen=maxlen)
+        self.total = 0
+
+    def emit(self, record):
+        try:
+            msg = record.getMessage()[:400]
+            tb = ""
+            if record.exc_info and record.exc_info[0] is not None:
+                tb = "".join(traceback.format_exception(*record.exc_info))[-700:]
+            last = self.buf[-1] if self.buf else None
+            if last is not None and last["msg"] == msg and last["name"] == record.name:
+                last["count"] += 1
+                last["ts"] = record.created
+            else:
+                self.buf.append(
+                    {"ts": record.created, "lvl": record.levelname, "name": record.name, "msg": msg, "tb": tb, "count": 1}
+                )
+            self.total += 1
+        except Exception:  # noqa: BLE001
+            pass
+
+
+_ERRLOG = ErrorRingHandler(ERRLOG_MAX)
+
+
+def install_error_log():
+    root = logging.getLogger()
+    if _ERRLOG not in root.handlers:
+        root.addHandler(_ERRLOG)
+
+
+def _errlog_ts(ts):
+    return datetime.fromtimestamp(ts, iran_timezone).strftime("%m/%d %H:%M:%S")
+
+
+def _errlog_text(limit=8):
+    items = list(_ERRLOG.buf)
+    now = time.time()
+    last_hour = sum(i["count"] for i in items if now - i["ts"] < 3600)
+    errors = sum(1 for i in items if i["lvl"] in ("ERROR", "CRITICAL"))
+    out = (
+        "🪵 <b>لاگ خطاها</b>\n"
+        f"در حافظه: {len(items)} مورد | ساعت اخیر: {last_hour} رخداد | ERROR: {errors}\n"
+        "<i>با ری‌استارت پاک می‌شود.</i>\n\n"
+    )
+    if not items:
+        return out + "✅ هنوز خطایی ثبت نشده است."
+    for i in reversed(items[-limit:]):
+        cnt = f" ×{i['count']}" if i["count"] > 1 else ""
+        out += f"• {_errlog_ts(i['ts'])} [{i['lvl']}]{cnt}\n<code>{html.escape(i['msg'][:170], quote=False)}</code>\n"
+    return out[:3900]
+
+
+def _errlog_markup():
+    b = InlineKeyboardButton
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [b(text="🔄 تازه‌سازی", callback_data="errlog_home"), b(text="📥 دانلود کامل", callback_data="errlog_dl")],
+            [b(text="🧹 پاک‌کردن", callback_data="errlog_clear"), b(text="♻️ ری‌استارت ربات", callback_data="errlog_restart")],
+            [b(text="🔙 بازگشت", callback_data="admin_home")],
+        ]
+    )
+
+
+@dp.callback_query(F.data == "errlog_home", MainAdmin())
+async def errlog_home_cb(call: types.CallbackQuery):
+    await call.answer()
+    await edit_or_send(call, _errlog_text(), _errlog_markup())
+
+
+@dp.callback_query(F.data == "errlog_clear", MainAdmin())
+async def errlog_clear_cb(call: types.CallbackQuery):
+    _ERRLOG.buf.clear()
+    _ERRLOG.total = 0
+    await call.answer("پاک شد ✅")
+    await edit_or_send(call, _errlog_text(), _errlog_markup())
+
+
+@dp.callback_query(F.data == "errlog_restart", MainAdmin())
+async def errlog_restart_ask_cb(call: types.CallbackQuery):
+    await call.answer()
+    b = InlineKeyboardButton
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[[b(text="✅ بله، ری‌استارت", callback_data="errlog_restart_yes"), b(text="❌ انصراف", callback_data="errlog_home")]]
+    )
+    await edit_or_send(
+        call,
+        "♻️ <b>ری‌استارت ربات؟</b>\n\nربات چند ثانیه قطع می‌شود و هاست (Railway) دوباره آن را بالا می‌آورد. "
+        "وضعیت مرحلهٔ پرداخت کاربران در دیتابیس ذخیره است و از دست نمی‌رود.",
+        markup,
+    )
+
+
+async def _do_restart():
+    await asyncio.sleep(1.5)
+    logging.shutdown()
+    os._exit(1)  # کد غیرصفر: سیاست ری‌استارت هاست دوباره اجرا می‌کند
+
+
+@dp.callback_query(F.data == "errlog_restart_yes", MainAdmin())
+async def errlog_restart_do_cb(call: types.CallbackQuery):
+    # جلوگیری از حلقهٔ ری‌استارت: اگر تلگرام همین کلیک را بعد از بالا آمدن دوباره بفرستد، نادیده گرفته می‌شود
+    try:
+        if get_setting("last_restart_cb") == str(call.id):
+            await call.answer()
+            return
+        set_setting("last_restart_cb", str(call.id))
+    except Exception as e:  # noqa: BLE001
+        logging.warning("restart guard failed: %s", e)
+    await call.answer("♻️ در حال ری‌استارت…")
+    await edit_or_send(call, "♻️ ربات تا چند ثانیهٔ دیگر دوباره بالا می‌آید…", None)
+    logging.warning("restart requested by admin %s", call.from_user.id)
+    spawn(_do_restart())
+
+
+@dp.callback_query(F.data == "errlog_dl", MainAdmin())
+async def errlog_dl_cb(call: types.CallbackQuery):
+    items = list(_ERRLOG.buf)
+    if not items:
+        await call.answer("لاگی برای دانلود نیست.", show_alert=True)
+        return
+    await call.answer("در حال ارسال…")
+    parts = []
+    for i in items:
+        cnt = f" (x{i['count']})" if i["count"] > 1 else ""
+        parts.append(f"[{_errlog_ts(i['ts'])}] {i['lvl']} {i['name']}{cnt}\n{i['msg']}\n{i['tb']}".rstrip())
+    data = ("\n" + "-" * 40 + "\n").join(parts).encode("utf-8")
+    await call.message.answer_document(
+        BufferedInputFile(data, filename=f"bot_errors_{today_iran().isoformat()}.txt"),
+        caption=f"📥 {len(items)} مورد آخر",
+    )
+
+
+# ---------------------------------------------------------------------------
+# بکاپ هوشمند: رویدادی (سبک)، تأیید سلامت، نگهداری محدود در کانال، وضعیت و تست
+# ---------------------------------------------------------------------------
+BACKUP_LIGHT_TABLES = {
+    "users", "services", "user_configs", "requests", "kv_settings", "wallet_tx", "discount_codes",
+    "code_uses", "categories", "custom_buttons", "setting_versions", "gift_codes", "gift_uses",
+}
+_BK_KEY_TABLES = {"users": "👥 کاربر", "requests": "🧾 درخواست", "wallet_tx": "💳 تراکنش", "user_configs": "📦 کانفیگ"}
+_BK = {"dirty": False, "last_event": 0.0, "busy": False, "fails": 0, "start": time.time(), "last_stale_alert": 0.0, "last_ch_alert": 0.0}
+
+
+def install_backup_watch():
+    """هر تغییر در جدول‌های مهم (پرداخت، کیف پول، سرویس، تخفیف، نسخهٔ تنظیمات) علامت «تغییر کرده» می‌زند."""
+    watch = tuple(c for c in (WalletTx, Request, UserConfig, SettingVersion, DiscountCode, GiftCode, Service, Category))
+
+    def _after_flush(session, flush_context):
+        try:
+            if _BK["dirty"]:
+                return
+            for obj in list(session.new) + list(session.dirty):
+                if isinstance(obj, watch):
+                    _BK["dirty"] = True
+                    return
+        except Exception:  # noqa: BLE001
+            pass
+
+    sa_event.listen(SessionLocal, "after_flush", _after_flush)
+
+    def _count_cfg_adds(session, flush_context):
+        try:
+            n = sum(1 for o in session.new if isinstance(o, UserConfig))
+            if n:
+                _CFG_ADDS.extend([time.time()] * n)
+                del _CFG_ADDS[:-5000]
+        except Exception:  # noqa: BLE001
+            pass
+
+    sa_event.listen(SessionLocal, "after_flush", _count_cfg_adds)
+
+
+def _backup_channels():
+    out = []
+    for k in ("backup_channel", "backup_channel2"):
+        raw = (get_setting(k) or "").strip()
+        if raw:
+            try:
+                ref = chat_ref(raw)
+            except ValueError:
+                continue
+            if ref not in out:
+                out.append(ref)
+    return out
+
+
+def _backup_caption(title, counts, data):
+    parts = [f"{label}: {counts[t]}" for t, label in _BK_KEY_TABLES.items() if t in counts]
+    enc = "🔐 رمزنگاری‌شده" if data.startswith(_BACKUP_MAGIC) else "⚠️ بدون رمز"
+    return f"{title} - {get_current_jalali()}\n" + " | ".join(parts) + f"\nحجم: {len(data) // 1024} KB | {enc}"
+
+
+async def _bk_track(bot, chat_id, msg_id, pool):
+    """شناسهٔ پیام‌های بکاپ هر کانال را نگه می‌دارد و مازاد بر backup_keep را حذف می‌کند (جدا برای شبانه و رویدادی)."""
+    try:
+        try:
+            d = json.loads(get_setting("backup_msgs") or "{}")
+        except ValueError:
+            d = {}
+        if not isinstance(d, dict):
+            d = {}
+        key = f"{chat_id}|{pool}"
+        ids = [i for i in d.get(key, []) if isinstance(i, int)]
+        ids.append(int(msg_id))
+        keep = max(5, get_int("backup_keep") or 30)
+        while len(ids) > keep:
+            old = ids.pop(0)
+            try:
+                await bot.delete_message(chat_id=chat_id, message_id=old)
+            except Exception as e:  # noqa: BLE001
+                logging.warning("backup retention: delete %s failed: %s", old, e)
+        d[key] = ids
+        set_setting("backup_msgs", json.dumps(d))
+    except Exception as e:  # noqa: BLE001
+        logging.warning("backup tracking failed: %s", e)
+
+
+async def _send_to_channels(bot, data, caption, pool):
+    ok = 0
+    for ch in _backup_channels():
+        try:
+            await send_backup(bot, ch, caption, data, pool=pool)
+            ok += 1
+        except Exception as e:  # noqa: BLE001
+            logging.warning("backup to channel %s failed: %s", ch, e)
+            if time.time() - _BK["last_ch_alert"] > 6 * 3600:
+                _BK["last_ch_alert"] = time.time()
+                try:
+                    await bot.send_message(
+                        chat_id=ADMIN_ID,
+                        text=f"⚠️ ارسال بکاپ به کانال ({esc(str(ch))}) ناموفق بود: {err_text(e)}\nمطمئن شوید ربات در کانال «ادمین» است و اجازهٔ ارسال فایل دارد.",
+                    )
+                except Exception as e2:  # noqa: BLE001
+                    logging.warning("backup-failure alert to admin failed: %s", e2)
+    return ok
+
+
+_CFG_ADDS = []  # زمان افزوده‌شدن کانفیگ‌های جدید (فقط در حافظه؛ برای دقیق‌تر شدن هشدار)
+_CFG_REASON_TXT = {"auto": "انقضای خودکار", "admin": "ادمین", "user": "کاربر"}
+
+
+def _cfg_drop_line(label, prev, cur, t0, t1):
+    """فقط «کاهش بدون توضیح» (بعد از کم‌کردن حذف‌های ثبت‌شده) هشدار می‌دهد؛ وگرنه None."""
+    if not t0:  # اولین بکاپ بعد از نصب این قابلیت: فقط مبنا ثبت می‌شود
+        return None
+    dels = {"auto": 0, "admin": 0, "user": 0}
+    for ts, why, n in _cfg_del_entries():
+        try:
+            if t0 < float(ts) <= t1 and why in dels:
+                dels[why] += int(n)
+        except (TypeError, ValueError):
+            continue
+    adds = sum(1 for ts in _CFG_ADDS if t0 < ts <= t1)
+    known = sum(dels.values())
+    unexplained = prev + adds - known - cur
+    if unexplained < max(1, get_int("drop_alert_min") or 2):
+        if prev > cur:
+            logging.info("config count %s -> %s fully explained by logged deletes %s", prev, cur, dels)
+        return None
+    line = f"{label}: {prev} ← {cur}"
+    if known:
+        line += "\n✅ حذف‌های ثبت‌شده: " + "، ".join(f"{n} {_CFG_REASON_TXT[k]}" for k, n in dels.items() if n)
+    line += f"\n❓ <b>{unexplained} مورد بدون توضیح</b> (نه حذف ادمین، نه کاربر، نه حذف خودکار)"
+    return line
+
+
+async def _backup_after_success(bot, counts, data):
+    set_setting("last_backup_ok_ts", str(int(time.time())))
+    set_setting("last_backup_enc", "1" if data.startswith(_BACKUP_MAGIC) else "0")
+    try:
+        prev = json.loads(get_setting("backup_prev_counts") or "{}")
+    except ValueError:
+        prev = {}
+    if not isinstance(prev, dict):
+        prev = {}
+    warn = []
+    snap_ts = float(_SNAP.get("ts") or time.time())
+    try:
+        prev_ts = float(get_setting("backup_prev_ts") or 0)
+    except ValueError:
+        prev_ts = 0.0
+    for t, label in _BK_KEY_TABLES.items():
+        if t not in counts or not isinstance(prev.get(t), int):
+            continue
+        if t == "user_configs":
+            _ln = _cfg_drop_line(label, prev[t], counts[t], prev_ts, snap_ts)
+            if _ln:
+                warn.append(_ln)
+        elif prev[t] >= 20 and counts[t] < prev[t] * 0.8:
+            warn.append(f"{label}: {prev[t]} ← {counts[t]}")
+    set_setting("backup_prev_counts", json.dumps({**prev, **counts}))
+    set_setting("backup_prev_ts", str(snap_ts))
+    del _CFG_ADDS[:]  # پنجره‌ی قبلی بسته شد
+    if warn:
+        try:
+            await bot.send_message(
+                chat_id=ADMIN_ID,
+                text="⚠️ <b>کاهش ناگهانی داده نسبت به بکاپ قبلی</b>\n" + "\n".join(warn)
+                + "\nاگر عمدی نبوده، قبل از هر کاری فایل بکاپ قبلی را نگه دارید.",
+            )
+        except Exception as e:  # noqa: BLE001
+            logging.warning("backup drop alert failed: %s", e)
+
+
+async def _backup_event_step(bot):
+    if _BK["busy"] or not _BK["dirty"] or not get_bool("backup_event_on"):
+        return
+    gap = max(5, get_int("backup_event_min") or 30) * 60
+    if time.time() - _BK["last_event"] < gap or not _backup_channels():
+        return
+    _BK["busy"] = True
+    try:
+        _BK["dirty"] = False  # تغییرهای حین ساخت دوباره علامت می‌خورند
+        data, counts = await asyncio.to_thread(build_backup_full, True)
+        caption = _backup_caption("🔄 بکاپ رویدادی (سبک)", counts, data)
+        if not await _send_to_channels(bot, data, caption, "ev"):
+            raise RuntimeError("ارسال به هیچ کانالی موفق نبود")
+        _BK["last_event"] = time.time()
+        _BK["fails"] = 0
+        await _backup_after_success(bot, counts, data)
+    except Exception as e:  # noqa: BLE001
+        _BK["dirty"] = True
+        _BK["fails"] += 1
+        _BK["last_event"] = time.time() - gap + 300  # تلاش دوباره بعد از ۵ دقیقه
+        logging.warning("event backup failed (%d): %s", _BK["fails"], e)
+        if _BK["fails"] == 3:
+            await report_error(bot, "بکاپ رویدادی", e)
+    finally:
+        _BK["busy"] = False
+
+
+async def _backup_stale_step(bot):
+    if not get_bool("backup_on"):
+        return
+    now = time.time()
+    try:
+        last = float(get_setting("last_backup_ok_ts") or 0)
+    except ValueError:
+        last = 0.0
+    if now - (last or _BK["start"]) > 26 * 3600 and now - _BK["last_stale_alert"] > 6 * 3600:
+        _BK["last_stale_alert"] = now
+        await bot.send_message(
+            chat_id=ADMIN_ID,
+            text="⚠️ بیش از ۲۶ ساعت است هیچ بکاپ موفقی انجام نشده. منوی «🧰 بکاپ ← 🧪 تست سلامت بکاپ» را بزنید و لاگ خطاها را ببینید.",
+        )
+
+
+async def job_backup_tick(bot):
+    """هر دقیقه از scheduler صدا زده می‌شود: بکاپ رویدادی + هشدار بکاپ‌نخورده."""
+    try:
+        await _backup_event_step(bot)
+        await _backup_stale_step(bot)
+    except Exception as e:  # noqa: BLE001
+        logging.warning("backup tick error: %s", e)
+
+
+def _backup_status_text():
+    try:
+        last = float(get_setting("last_backup_ok_ts") or 0)
+    except ValueError:
+        last = 0.0
+    enc = "فعال ✅" if _backup_fernet() is not None else "غیرفعال ⚠️ (BACKUP_KEY ست نشده)"
+    ev = f"روشن (حداکثر هر {max(5, get_int('backup_event_min') or 30)} دقیقه)" if get_bool("backup_event_on") else "خاموش"
+    return (
+        f"🕒 آخرین بکاپ موفق: {_errlog_ts(last) if last else '—'}\n"
+        f"🔐 رمزنگاری: {enc}\n"
+        f"📡 کانال‌های بکاپ: {len(_backup_channels())}\n"
+        f"🔄 بکاپ رویدادی: {ev}\n"
+        f"🗂 نگهداری در کانال: {max(5, get_int('backup_keep') or 30)} بکاپ (برای هر نوع)"
+    )
+
+
+@dp.callback_query(F.data == "backup_selftest", MainAdmin())
+async def backup_selftest(call: types.CallbackQuery):
+    await call.answer("در حال ساخت و بررسی بکاپ…")
+    back = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 بازگشت", callback_data="admin_backup")]])
+    try:
+        data, counts = await asyncio.to_thread(build_backup_full, False)
+        await asyncio.to_thread(parse_backup, data)  # رمزگشایی + ساختار، دقیقاً مثل بازیابی
+        rows = "\n".join(f"• {k}: {v}" for k, v in counts.items())
+        warn = "" if data.startswith(_BACKUP_MAGIC) else "\n\n⚠️ بکاپ رمزنگاری نشده است؛ متغیر BACKUP_KEY را در هاست ست کنید."
+        text = f"✅ <b>تست بکاپ موفق بود</b> (ساخت، فشرده‌سازی، رمزگشایی و بررسی ساختار)\nحجم: {len(data) // 1024} KB\n\n{rows}{warn}"
+    except Exception as e:  # noqa: BLE001
+        logging.warning("backup selftest failed: %s", e)
+        text = f"❌ تست بکاپ ناموفق بود: {err_text(e)}"
+    await edit_or_send(call, text[:3900], back)
+
+
+# ---------------------------------------------------------------------------
+# مصرف و اعتبار Railway (نیاز به متغیر RAILWAY_API_TOKEN)
+# ساختار API (نام فیلدها) از طریق introspection کشف می‌شود تا با تغییر Railway نشکند.
+# ---------------------------------------------------------------------------
+RAILWAY_GQL = "https://backboard.railway.com/graphql/v2"
+_RW = {"fields": None}
+_RW_TYPEREF = "kind name ofType { kind name ofType { kind name ofType { kind name } } }"
+_RW_SCALARS = {"Int", "Float", "String", "Boolean", "DateTime", "BigInt"}
+_RW_WANT = re.compile(r"credit|balance|trial|remain|usage|day|limit|value|measure|cost|estimat", re.I)
+
+
+def _rw_base(t):
+    while t and t.get("kind") in ("NON_NULL", "LIST"):
+        t = t.get("ofType")
+    return t or {}
+
+
+async def _rw_gql(query, variables=None):
+    token = os.environ.get("RAILWAY_API_TOKEN", "").strip()
+    if not token:
+        raise RuntimeError("RAILWAY_API_TOKEN ست نشده است.")
+    async with ClientSession(timeout=ClientTimeout(total=20)) as session:
+        async with session.post(
+            RAILWAY_GQL,
+            json={"query": query, "variables": variables or {}},
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        ) as resp:
+            body = await resp.json(content_type=None)
+    if not isinstance(body, dict):
+        raise RuntimeError("پاسخ نامعتبر از Railway.")
+    if body.get("errors"):
+        raise RuntimeError("; ".join(str(e.get("message", e))[:160] for e in body["errors"][:2]))
+    return body.get("data") or {}
+
+
+async def _rw_query_fields():
+    if _RW["fields"] is None:
+        q = 'query { __type(name: "Query") { fields { name args { name type { %s } } type { %s } } } }' % (_RW_TYPEREF, _RW_TYPEREF)
+        data = await _rw_gql(q)
+        _RW["fields"] = {f["name"]: f for f in (data.get("__type") or {}).get("fields", [])}
+    return _RW["fields"]
+
+
+async def _rw_type_info(type_name):
+    q = "query($n:String!){ __type(name:$n){ kind fields { name type { %s } } enumValues { name } } }" % _RW_TYPEREF
+    return (await _rw_gql(q, {"n": type_name})).get("__type") or {}
+
+
+async def _rw_select(type_name, depth=1):
+    info = await _rw_type_info(type_name)
+    parts = []
+    for fl in info.get("fields") or []:
+        base, nm = _rw_base(fl["type"]), fl["name"]
+        if not _RW_WANT.search(nm):
+            continue
+        if base.get("name") in _RW_SCALARS or base.get("kind") == "ENUM":
+            parts.append(nm)
+        elif depth > 0 and base.get("kind") == "OBJECT":
+            sub = await _rw_select(base["name"], depth - 1)
+            if sub:
+                parts.append(f"{nm} {{ {sub} }}")
+    return " ".join(parts[:14])
+
+
+def _rw_lines(obj, prefix=""):
+    out = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            out += _rw_lines(v, f"{prefix}{k}.")
+    elif isinstance(obj, list):
+        for v in obj[:12]:
+            if isinstance(v, dict) and all(not isinstance(x, (dict, list)) for x in v.values()):
+                out.append((prefix[:-1] or "item", ", ".join(f"{k}={x}" for k, x in v.items())))
+            else:
+                out += _rw_lines(v, prefix)
+    elif obj is not None:
+        out.append((prefix[:-1], obj))
+    return out
+
+
+def _rw_args_literal(field, env_map):
+    """آرگومان‌های اجباری فیلد را از متغیرهای محیطی Railway پر می‌کند؛ اگر نشد None برمی‌گرداند."""
+    pairs = []
+    for a in field.get("args") or []:
+        if (a.get("type") or {}).get("kind") != "NON_NULL":
+            continue
+        val = env_map.get(a["name"])
+        if not val:
+            return None, a["name"]
+        pairs.append(f"{a['name']}: {json.dumps(val)}")
+    return ", ".join(pairs), None
+
+
+async def _rw_try_select(field_name, depth=2):
+    """فیلد سطح‌بالای Query را با آرگومان‌های قابل‌حدس امتحان می‌کند و خطوط داده را برمی‌گرداند."""
+    fields = await _rw_query_fields()
+    f = fields.get(field_name)
+    if not f:
+        return []
+    env_map = {
+        "projectId": os.environ.get("RAILWAY_PROJECT_ID", ""),
+        "environmentId": os.environ.get("RAILWAY_ENVIRONMENT_ID", ""),
+    }
+    args, _missing = _rw_args_literal(f, env_map)
+    if args is None:
+        return []
+    sel = await _rw_select(_rw_base(f["type"]).get("name"), depth)
+    if not sel:
+        return []
+    data = await _rw_gql("query { %s%s { %s } }" % (field_name, f"({args})" if args else "", sel))
+    return _rw_lines(data.get(field_name))
+
+
+async def _rw_credit_lines():
+    """اعتبار/حساب: چند مسیر محتمل را به‌ترتیب امتحان می‌کند (API ریل‌وی تغییر می‌کند)."""
+    fields = await _rw_query_fields()
+    tried, errors = [], []
+    for name in ("customerForUser", "me", "usage"):
+        if name not in fields:
+            continue
+        tried.append(name)
+        try:
+            lines = await _rw_try_select(name, depth=3 if name == "me" else 2)
+            if lines:
+                return lines
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"{name}: {err_text(e)[:90]}")
+    hint = "، ".join(sorted(n for n in fields if re.search(r"customer|credit|billing|usage|subscription|workspace|me$", n, re.I))[:14])
+    raise RuntimeError(
+        "اعتبار از API قابل‌خواندن نبود"
+        + (f" (امتحان‌شده: {', '.join(tried)})" if tried else "")
+        + (f" — {'; '.join(errors)}" if errors else "")
+        + (f". فیلدهای مرتبط موجود: {hint}" if hint else "")
+    )
+
+
+async def _rw_estimated_lines():
+    pid = os.environ.get("RAILWAY_PROJECT_ID", "").strip()
+    if not pid:
+        return []
+    fields = await _rw_query_fields()
+    f = fields.get("estimatedUsage")
+    if not f:
+        return []
+    arg_names = {a["name"]: a for a in f.get("args") or []}
+    parts = []
+    if "projectId" in arg_names:
+        parts.append(f"projectId: {json.dumps(pid)}")
+    if "measurements" in arg_names:
+        enum_name = _rw_base(arg_names["measurements"]["type"]).get("name")
+        vals = [v["name"] for v in (await _rw_type_info(enum_name)).get("enumValues") or []]
+        use = [v for v in vals if re.search(r"CPU|MEMORY|NETWORK|DISK|EGRESS", v, re.I) and "LIMIT" not in v and not v.endswith("_2")] or vals
+        parts.append("measurements: [%s]" % ", ".join(use[:12]))
+    sel = await _rw_select(_rw_base(f["type"]).get("name"), depth=0)
+    if not sel:
+        return []
+    data = await _rw_gql("query { estimatedUsage(%s) { %s } }" % (", ".join(parts), sel))
+    return data.get("estimatedUsage") or []
+
+
+# نرخ‌های عمومی Railway (دلار) برای تبدیل مقدار به هزینهٔ تقریبی؛ واحدها: CPU = vCPU-دقیقه، رم/دیسک = GB-دقیقه، شبکه = GB
+_RW_RATES = {
+    "CPU_USAGE": (0.000463, "vCPU-min"),
+    "MEMORY_USAGE_GB": (0.000231, "GB-min"),
+    "NETWORK_TX_GB": (0.05, "GB"),
+    "DISK_USAGE_GB": (0.00000579, "GB-min"),
+}
+
+
+def _rw_estimated_text(items):
+    rows, total = [], 0.0
+    if isinstance(items, dict):
+        items = [items]
+    for it in items or []:
+        if not isinstance(it, dict):
+            continue
+        m = str(it.get("measurement", ""))
+        try:
+            v = float(it.get("estimatedValue", 0))
+        except (TypeError, ValueError):
+            continue
+        rate = _RW_RATES.get(m)
+        if rate:
+            cost = v * rate[0]
+            total += cost
+            rows.append(f"• {m}: <code>{v:,.2f}</code> {rate[1]} ≈ <b>${cost:.3f}</b>")
+        elif v:
+            rows.append(f"• {m}: <code>{v:,.3f}</code> (رایگان/نامشخص)")
+    if not rows:
+        return []
+    rows.append(f"\n💵 جمع هزینهٔ تقریبی: <b>${total:.2f}</b>")
+    return rows
+
+
+async def railway_report():
+    if not os.environ.get("RAILWAY_API_TOKEN", "").strip():
+        return (
+            "📊 <b>مصرف Railway</b>\n\nمتغیر <code>RAILWAY_API_TOKEN</code> ست نشده است.\n"
+            "از railway.com/account/tokens یک توکن بسازید و در Variables با همین نام بگذارید.\n"
+            "(روی Render این قابلیت کار نمی‌کند؛ Render API اعتبار ندارد.)"
+        )
+    out = ["📊 <b>مصرف و اعتبار Railway</b>"]
+    try:
+        lines = await _rw_credit_lines()
+        out.append("\n<b>اعتبار / حساب:</b>")
+        out += [f"• {html.escape(str(k))}: <code>{html.escape(str(v))}</code>" for k, v in lines] or ["• داده‌ای برنگشت."]
+    except Exception as e:  # noqa: BLE001
+        logging.warning("railway credit query failed: %s", e)
+        out.append(f"\n⚠️ اعتبار: {html.escape(err_text(e))}")
+    try:
+        est = _rw_estimated_text(await _rw_estimated_lines())
+        if est:
+            out.append("\n<b>مصرف تخمینی این دوره:</b>")
+            out += est
+    except Exception as e:  # noqa: BLE001
+        logging.warning("railway estimated usage failed: %s", e)
+        out.append(f"\n⚠️ مصرف تخمینی: {html.escape(err_text(e))}")
+    out.append("\n<i>هزینه‌ها با نرخ‌های عمومی Railway محاسبه شده‌اند و تقریبی‌اند؛ عدد دقیق در داشبورد Railway است.</i>")
+    return "\n".join(out)[:3900]
+
+
+@dp.callback_query(F.data == "railway_usage", MainAdmin())
+async def railway_usage_cb(call: types.CallbackQuery):
+    await call.answer("در حال دریافت…")
+    b = InlineKeyboardButton
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[[b(text="🔄 تازه‌سازی", callback_data="railway_usage"), b(text="🔙 بازگشت", callback_data="admin_home")]]
+    )
+    try:
+        text = await railway_report()
+    except Exception as e:  # noqa: BLE001
+        logging.warning("railway report failed: %s", e)
+        text = f"❌ خطا: {html.escape(err_text(e))}"
+    await edit_or_send(call, text, markup)
+
+
+async def job_railway(bot):
+    if not get_bool("railway_daily_on") or not os.environ.get("RAILWAY_API_TOKEN", "").strip():
+        return
+    await bot.send_message(chat_id=ADMIN_ID, text=await railway_report())
+
+
+async def job_autodelete(bot):
+    """سرویسِ تمام‌شده (زمان یا حجم) که N روز تمدید نشده را حذف می‌کند.
+    قبل از حذف حتماً یک هشدار «فردا حذف می‌شود» به کاربر می‌رود؛ حذف‌ها با علت «auto» ثبت می‌شوند."""
+    if not get_bool("autodel_on"):
+        return
+    days = max(1, get_int("autodel_days") or 3)
+    today = today_iran()
+    with SessionLocal() as s:
+        rows = [(c.id, c.user_id, c.config_name, c.config_details, c.expires_at, c.service_id) for c in s.query(UserConfig).all()]
+        pending = {
+            r.config_id for r in s.query(Request).filter(Request.status == "unanswered", Request.config_id.isnot(None)).all()
+        }
+    removed = {"time": 0, "volume": 0}
+    deleted = 0
+    for cid, uid, name, details, exp, sid in rows:
+        if cid in pending:  # درخواست تمدیدِ در انتظار تأیید دارد
+            continue
+        try:
+            left = _days_left(exp)
+            time_done = left is not None and left < 0
+            vol_done = False
+            if not time_done and get_bool("usage_on"):
+                u = cached_usage(details, max_age=6 * 3600)
+                if u is not None:
+                    vol_done = usage_is_finished(u)
+                    if not vol_done and get_setting(f"adv_{cid}"):
+                        set_setting(f"adv_{cid}", "")
+            if time_done:
+                age, why = -left, "time"
+            elif vol_done:
+                first = get_setting(f"adv_{cid}")
+                if not first:
+                    set_setting(f"adv_{cid}", today.isoformat())
+                    first = today.isoformat()
+                try:
+                    age = (today - date.fromisoformat(first)).days
+                except ValueError:
+                    age = 0
+                why = "volume"
+            else:
+                for k in (f"adw_{cid}", f"adv_{cid}"):  # تمدید شده یا هنوز تمام نشده → علامت‌ها پاک
+                    if get_setting(k):
+                        set_setting(k, "")
+                continue
+            n = esc(name or "")
+            warned = get_setting(f"adw_{cid}")
+            if age >= days - 1 and not warned:
+                markup = None
+                if sid:
+                    markup = InlineKeyboardMarkup(
+                        inline_keyboard=[[InlineKeyboardButton(text="🔄 تمدید سرویس", callback_data=f"renew_{cid}")]]
+                    )
+                await gsend(
+                    bot, uid,
+                    f"⚠️ سرویس «{n}» {'منقضی' if why == 'time' else 'تمام'} شده و اگر تا فردا تمدید نشود حذف می‌شود 👇",
+                    markup,
+                )
+                set_setting(f"adw_{cid}", today.isoformat())
+                await asyncio.sleep(0.05)
+                continue
+            if age < days or not warned or warned >= today.isoformat():
+                continue
+            if deleted >= 100:  # سقف ایمنی در هر اجرا
+                break
+            fresh = await _cfg_finished_now(exp, details)  # دوباره و تازه، درست قبل از حذف
+            if not fresh:
+                continue
+            with SessionLocal() as s:
+                cfg = s.get(UserConfig, cid)
+                if cfg is None or cfg.expires_at != exp:
+                    continue
+                s.delete(cfg)
+                s.commit()
+            _cfg_delete_cleanup(cid, "auto")
+            deleted += 1
+            removed[why] += 1
+            txt = (get_setting("autodel_text") or DEFAULTS["autodel_text"]).replace("{name}", n)
+            await gsend(bot, uid, txt)
+            await asyncio.sleep(0.05)
+        except Exception as e:  # noqa: BLE001
+            logging.warning("autodelete cfg %s failed: %s", cid, e)
+    if deleted:
+        log_action(ADMIN_ID, f"حذف خودکار {deleted} سرویس تمدیدنشده")
+        try:
+            await bot.send_message(
+                chat_id=ADMIN_ID,
+                text=f"🗑 حذف خودکار: {deleted} سرویس تمدیدنشده حذف شد (به‌خاطر زمان: {removed['time']}، به‌خاطر حجم: {removed['volume']}). "
+                "این‌ها در هشدار «کاهش ناگهانی» به‌عنوان حذف شناخته‌شده حساب می‌شوند.",
+            )
+        except Exception as e:  # noqa: BLE001
+            logging.warning("autodelete admin notice failed: %s", e)
+
+
 JOBS = [
     ("backup", 3, 0, job_backup),
+    ("railway", 9, 30, job_railway),
     ("reconcile", 3, 30, job_reconcile),
     ("cleanup", 4, 0, job_cleanup),
     ("weekly", 9, 0, job_weekly_report),
     ("reminders", 10, 0, job_reminders),
+    ("autodel", 10, 30, job_autodelete),
     ("growthd", 11, 0, job_growth_daily),
     ("report", 23, 30, job_report),
 ]
@@ -15543,13 +23110,16 @@ async def scheduler(bot):
     while True:
         try:
             await run_jobs(bot)
+            await job_backup_tick(bot)
             await job_scheduled_broadcasts(bot)
             await job_channel_posts(bot)
             await job_autoposts(bot)
             await job_pending_reminder(bot)
+            await job_gift_expiry_tick(bot)
             spawn(job_usage_alerts(bot))
             spawn(job_growth_tick(bot))
             spawn(job_v3_tick(bot))
+            spawn(job_v13_tick(bot))
         except Exception as e:  # noqa: BLE001
             logging.error("scheduler error: %s", e)
             await report_error(bot, "زمان‌بند اصلی", e)
@@ -15571,6 +23141,1664 @@ async def keepalive():
                 logging.info("keepalive ping failed: %s", e)
 
 
+# ===========================================================================
+# v13 — ظاهر پنل کاربر، ابزارهای فروش و خلاصه‌ی ادمین
+# همه‌ی قابلیت‌ها از «تنظیمات ربات ← 🎨 ظاهر پنل کاربر / 🚀 ابزارهای فروش» قابل خاموش/روشن‌اند.
+# ===========================================================================
+import contextvars
+from urllib.parse import parse_qsl
+
+try:
+    from aiogram.types import CopyTextButton
+except Exception:  # noqa: BLE001  (نسخه‌ی قدیمی aiogram)
+    CopyTextButton = None
+try:
+    from aiogram.types import WebAppInfo
+except Exception:  # noqa: BLE001
+    WebAppInfo = None
+
+
+def _model_has_field(model, name):
+    try:
+        return name in model.model_fields
+    except Exception:  # noqa: BLE001
+        return False
+
+
+_COPY_BTN_OK = CopyTextButton is not None and _model_has_field(InlineKeyboardButton, "copy_text")
+_STYLE_OK = _model_has_field(InlineKeyboardButton, "style")
+TRIAL_PLAN_NAME = "🎁 سرویس تست رایگان"
+
+DEFAULTS.update(
+    {
+        # --- ظاهر پنل کاربر ---
+        "greet_on": "1",
+        "svc_badges_on": "1",
+        "glance_on": "1",
+        "club_bar_on": "1",
+        "plan_tags_on": "1",
+        "tag_eco_label": "💸 اقتصادی‌ترین",
+        "tag_big_label": "📦 پرحجم‌ترین",
+        "receipt_card_on": "1",
+        "live_status_on": "1",
+        "usage_hist_on": "1",
+        "copybtn_on": "1",
+        "placeholder_on": "1",
+        "placeholder_text": "از منوی پایین یا دکمه‌های بالا انتخاب کن 👇",
+        "typing_on": "1",
+        "fa_digits_on": "0",
+        "onboard_on": "1",
+        "bartheme_on": "1",
+        "celebrate_on": "1",
+        "celebrate_effect": "5046509860389126442",
+        "btn_colors_on": "1",
+        "btn_colors_kb": "1",
+        "btn_colors_admin": "1",
+        "btn_color_map": "{}",
+        "about_on": "1",
+        "bot_description": "🔒 Swan VPN — سرویس پرسرعت و پایدار با پشتیبانی سریع.\nاز دکمه «شروع» بزن، پلن مناسبت رو انتخاب کن و در چند دقیقه وصل شو.",
+        "bot_short_description": "🔒 Swan VPN | خرید و تمدید سریع، پشتیبانی انسانی",
+        # --- ابزارهای فروش ---
+        "autorenew_on": "1",
+        "autorenew_days": "1",
+        "gift_on": "1",
+        "gift_days": "30",
+        "longterm_on": "1",
+        "longterm_per_month": "3",
+        "longterm_max": "15",
+        "social_week_on": "1",
+        "social_week_min": "10",
+        "hh_on": "0",
+        "hh_from": "20",
+        "hh_to": "23",
+        "hh_percent": "10",
+        "rebuy_disc_on": "1",
+        "rebuy_disc_percent": "10",
+        "rebuy_disc_days": "2",
+        "webapp_on": "0",
+        "agent_on": "1",
+        "trialend_on": "1",
+        "trialend_percent": "20",
+        # --- ادمین ---
+        "admin_yday_on": "1",
+    }
+)
+
+SETTING_PAGES.update(
+    {
+        "ui13": "🎨 ظاهر پنل کاربر",
+        "sales13": "🚀 ابزارهای فروش بیشتر",
+    }
+)
+
+SETTINGS.update(
+    {
+        "greet_on": dict(page="ui13", type="toggle", label="خوش‌آمدگویی بر اساس ساعت (صبح/ظهر/عصر/شب بخیر)"),
+        "svc_badges_on": dict(page="ui13", type="toggle", label="نشان وضعیت 🟢🟡🔴 با روز و درصد کنار هر سرویس"),
+        "glance_on": dict(page="ui13", type="toggle", label="صفحه‌ی «همه‌ی سرویس‌ها در یک نگاه»"),
+        "club_bar_on": dict(page="ui13", type="toggle", label="نوار سطح باشگاه تا سطح بعد"),
+        "plan_tags_on": dict(page="ui13", type="toggle", label="برچسب اقتصادی‌ترین / پرحجم‌ترین روی پلن‌ها"),
+        "tag_eco_label": dict(page="ui13", type="text", label="متن برچسب اقتصادی‌ترین"),
+        "tag_big_label": dict(page="ui13", type="text", label="متن برچسب پرحجم‌ترین"),
+        "receipt_card_on": dict(page="ui13", type="toggle", label="کارت رسید (پلن، مبلغ، شماره‌ی پیگیری، تاریخ پایان)"),
+        "live_status_on": dict(page="ui13", type="toggle", label="پیام زنده‌ی «رسید دریافت شد ← بررسی ← ساخت ← تحویل»"),
+        "usage_hist_on": dict(page="ui13", type="toggle", label="مینی‌نمودار مصرف ۷ روز اخیر"),
+        "copybtn_on": dict(page="ui13", type="toggle", label="دکمه‌ی کپی واقعی تلگرام (با یک لمس)"),
+        "placeholder_on": dict(page="ui13", type="toggle", label="متن راهنما داخل کادر تایپ"),
+        "placeholder_text": dict(page="ui13", type="text", label="متن راهنمای کادر تایپ (حداکثر ۶۰ نویسه)"),
+        "typing_on": dict(page="ui13", type="toggle", label="نشانگر «در حال تایپ…» هنگام کارهای کند"),
+        "fa_digits_on": dict(page="ui13", type="toggle", label="ارقام فارسی در همه‌ی پیام‌ها (داخل کد/لینک تغییر نمی‌کند)"),
+        "onboard_on": dict(page="ui13", type="toggle", label="مسیر راه‌اندازی کاربر جدید (دستگاه ← آموزش ← تست)"),
+        "bartheme_on": dict(page="ui13", type="toggle", label="انتخاب تم نوار حجم توسط کاربر"),
+        "celebrate_on": dict(page="ui13", type="toggle", label="افکت جشن روی پیام تحویل سرویس (نیاز به aiogram جدید)"),
+        "celebrate_effect": dict(page="ui13", type="text", label="شناسه‌ی افکت (پیش‌فرض 🎉)"),
+        "btn_colors_on": dict(page="ui13", type="toggle", label="دکمه‌های رنگی (نیاز به Bot API 9.4 و aiogram جدید)"),
+        "btn_colors_kb": dict(page="ui13", type="toggle", label="رنگی بودن دکمه‌های کیبورد پایین"),
+        "btn_colors_admin": dict(page="ui13", type="toggle", label="رنگی بودن دکمه‌های پنل مدیریت"),
+        "about_on": dict(page="ui13", type="toggle", label="«درباره‌ی ربات» و منوی دستورها"),
+        "bot_description": dict(page="ui13", type="text", label="متن توضیح ربات (حداکثر ۵۱۲ نویسه)"),
+        "bot_short_description": dict(page="ui13", type="text", label="توضیح کوتاه ربات (حداکثر ۱۲۰ نویسه)"),
+        # --- فروش ---
+        "autorenew_on": dict(page="sales13", type="toggle", label="تمدید خودکار از کیف پول (کاربر برای هر سرویس روشن می‌کند)"),
+        "autorenew_days": dict(page="sales13", type="num", label="تمدید خودکار وقتی روز مانده ≤", min=0, max=7),
+        "gift_on": dict(page="sales13", type="toggle", label="هدیه دادن سرویس با کد هدیه"),
+        "gift_days": dict(page="sales13", type="num", label="اعتبار کد هدیه (روز)", min=1, max=365),
+        "longterm_on": dict(page="sales13", type="toggle", label="تخفیف پلن‌های بلندمدت (پلن دلخواه ≥ ۶۰ روز) + نمایش قیمت ماهانه"),
+        "longterm_per_month": dict(page="sales13", type="num", label="درصد تخفیف به‌ازای هر ماه اضافه", min=0, max=20),
+        "longterm_max": dict(page="sales13", type="num", label="سقف تخفیف بلندمدت (٪)", min=0, max=50),
+        "social_week_on": dict(page="sales13", type="toggle", label="«این هفته X نفر خرید کردن» (از آمار واقعی)"),
+        "social_week_min": dict(page="sales13", type="num", label="حداقل تعداد برای نمایش", min=1, max=10000),
+        "hh_on": dict(page="sales13", type="toggle", label="ساعت تخفیف روزانه (Happy Hour)"),
+        "hh_from": dict(page="sales13", type="num", label="شروع ساعت تخفیف (۰ تا ۲۳)", min=0, max=23),
+        "hh_to": dict(page="sales13", type="num", label="پایان ساعت تخفیف (۱ تا ۲۴)", min=1, max=24),
+        "hh_percent": dict(page="sales13", type="num", label="درصد تخفیف ساعت تخفیف", min=1, max=50),
+        "rebuy_disc_on": dict(page="sales13", type="toggle", label="کد تخفیف بازگشت + دکمه‌ی «تمدید دوباره» وقتی حجم تموم شد"),
+        "rebuy_disc_percent": dict(page="sales13", type="num", label="درصد تخفیف بازگشت", min=1, max=50),
+        "rebuy_disc_days": dict(page="sales13", type="num", label="اعتبار کد بازگشت (روز)", min=1, max=30),
+        "webapp_on": dict(page="sales13", type="toggle", label="مینی‌اپ وب وضعیت سرویس (نیاز به آدرس https عمومی: PUBLIC_URL)"),
+        "agent_on": dict(page="sales13", type="toggle", label="کد معرف نماینده با کمیسیون ثابت (/agent_add)"),
+        "trialend_on": dict(page="sales13", type="toggle", label="تخفیف ۲۴ ساعته بعد از پایان سرویس تست"),
+        "trialend_percent": dict(page="sales13", type="num", label="درصد تخفیف بعد از تست", min=1, max=50),
+        "admin_yday_on": dict(page="sales13", type="toggle", label="مقایسه با دیروز در خلاصه‌ی پنل ادمین"),
+    }
+)
+for _gk, _gt, _gp in SETTING_GROUPS:
+    if _gk == "msg" and "ui13" not in _gp:
+        _gp.append("ui13")
+    if _gk == "sales" and "sales13" not in _gp:
+        _gp.append("sales13")
+
+GROWTH_CONDS.update({"bartheme": "bartheme_on", "autorenew": "autorenew_on", "giftsvc": "gift_on"})
+UB_ITEMS["svc"].insert(-2, dict(key="theme", label="🎨 تم نوار", cb="bth_{id}", cond="bartheme"))
+UB_ITEMS["svc"].insert(-2, dict(key="autorenew", label="♻️ تمدید خودکار", cb="ar_{id}", cond="autorenew"))
+UB_ITEMS["svc"].insert(-2, dict(key="wgfiles", label="📁 فایل‌های وایرگارد", cb="wgf_{id}", cond="wg"))
+UB_ITEMS["account"].insert(1, dict(key="giftsvc", label="🎁 هدیه دادن سرویس", cb="gsvc_start", wide=True, cond="giftsvc"))
+UB_ITEMS["main"].append(dict(key="giftsvc", label="🎁 هدیه دادن سرویس", cb="gsvc_start", wide=True, cond="giftsvc", hide_default=True))
+_st = ub_item("main", "statuspage")
+if _st:  # دکمه‌ی وضعیت سرورها به‌صورت پیش‌فرض برای کاربر دیده شود
+    _st["label"] = "🟢 وضعیت سرورها"
+    _st.pop("hide_default", None)
+
+# ---------------------------------------------------------------------------
+# ابزارهای کوچک
+# ---------------------------------------------------------------------------
+def greeting_text():
+    h = now_iran().hour
+    if 5 <= h < 12:
+        return "صبح بخیر ☀️"
+    if 12 <= h < 17:
+        return "ظهر بخیر 🌤"
+    if 17 <= h < 21:
+        return "عصر بخیر 🌇"
+    return "شب بخیر 🌙"
+
+
+async def send_typing(bot, chat_id, action="typing"):
+    if not get_bool("typing_on"):
+        return
+    try:
+        await bot.send_chat_action(chat_id=chat_id, action=action)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def sbtn(text, style=None, **kw):
+    """دکمه‌ی شیشه‌ای؛ اگر کتابخانه/Bot API از رنگ پشتیبانی کند و ادمین روشن کرده باشد رنگی می‌شود."""
+    if style and _STYLE_OK and get_bool("btn_colors_on"):
+        try:
+            return InlineKeyboardButton(text=text, style=style, **kw)
+        except Exception:  # noqa: BLE001
+            pass
+    return InlineKeyboardButton(text=text, **kw)
+
+
+# ===========================================================================
+# v14 — رنگ‌دهی خودکار دکمه‌ها (آبی / سبز / قرمز) برای کاربر، کیبورد پایین و ادمین
+# اگر aiogram/تلگرام از «style» پشتیبانی نکند، همه‌چیز بی‌رنگ و بدون خطا کار می‌کند.
+# ===========================================================================
+_IKB_ORIG = InlineKeyboardButton
+_KB_ORIG = KeyboardButton
+_KB_STYLE_OK = _model_has_field(KeyboardButton, "style")
+
+_ADMIN_CB_PREFIX = (
+    "admin_", "manage_user_", "ausers_", "ucfg_", "pm_", "diag_", "lv_", "rcp_", "errlog_",
+    "railway_", "host_", "rw_", "gh_", "spage_", "sedit_", "sreport_", "rx_", "del_cfg_user_", "flash_",
+    "acat", "bc_", "bcs_", "bci_", "bcc_", "bctg_", "apat_", "ubh", "kbh", "scx", "scl",
+)
+_ADMIN_CB_EXACT = {"aip", "aig", "ap", "sbak", "sadmins", "shealth", "bcol", "bcreset"}
+_NEUTRAL_MARK = ("⬅️", "🔙", "🏠", "↩️", "➡️", "◀️", "▶️", "بازگشت", "برگشت", "منوی اصلی", "صفحه اصلی", "انصراف", "قبلی", "بعدی", "بستن", "⚪", "خودکار")
+_DANGER_MARK = ("❌", "🗑", "⛔", "🚫", "🔴", "حذف", "لغو", "مسدود", "رد درخواست", "رد رسید", "رد کردن")
+_SUCCESS_MARK = (
+    "✅", "🛒", "💳", "🔄", "🎁", "💰", "💵", "🟢", "🚀", "➕", "تایید", "تأیید", "خرید", "پرداخت",
+    "شارژ", "تمدید", "دریافت", "ثبت", "افزودن", "ذخیره",
+)
+_NOOP_CB = ("noop", "cs_nop")
+
+
+def _cb_is_admin(cb):
+    cb = cb or ""
+    return cb in _ADMIN_CB_EXACT or cb.startswith(_ADMIN_CB_PREFIX)
+
+
+def _auto_style(text, cb=None):
+    """متن/callback دکمه را به یکی از primary / success / danger یا None (بی‌رنگ) تبدیل می‌کند."""
+    try:
+        if not get_bool("btn_colors_on"):
+            return None
+        admin = _cb_is_admin(cb)
+        if admin and not get_bool("btn_colors_admin"):
+            return None
+        t = (text or "").strip()
+        if not t or (cb or "") in _NOOP_CB or re.fullmatch(r"[\d\s/·•\-–|.،:]+", t):
+            return None
+        if any(m in t for m in _NEUTRAL_MARK):
+            return None
+        if any(m in t for m in _DANGER_MARK):
+            return "danger"
+        if any(m in t for m in _SUCCESS_MARK):
+            return "success"
+        return "primary"
+    except Exception:  # noqa: BLE001
+        return None
+
+
+_BCM = {"raw": None, "map": {}}
+_VALID_STYLES = ("primary", "success", "danger", "none")
+
+
+def _color_map():
+    """رنگ‌های دستی ادمین: {'cb:main_buy': 'success', 'kb:buy': 'none', 't:متن': 'danger'}"""
+    raw = get_setting("btn_color_map")
+    if raw != _BCM["raw"]:
+        try:
+            m = json.loads(raw or "{}")
+            m = m if isinstance(m, dict) else {}
+        except Exception:  # noqa: BLE001
+            m = {}
+        _BCM["raw"] = raw
+        _BCM["map"] = m
+    return _BCM["map"]
+
+
+def _color_override(text, cb=None):
+    """None = رنگ دستی ندارد؛ وگرنه primary/success/danger/none."""
+    try:
+        if not get_bool("btn_colors_on"):
+            return None
+        m = _color_map()
+        if not m:
+            return None
+        v = None
+        if cb:
+            v = m.get("cb:" + cb)
+            if v is None:
+                v = m.get("cb:" + re.sub(r"(?<=_)-?\d+$", "{id}", cb))
+        if v is None and text:
+            v = m.get("t:" + text)
+        return v if v in _VALID_STYLES else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+if _STYLE_OK:
+
+    class InlineKeyboardButton(_IKB_ORIG):  # type: ignore[no-redef]
+        """مثل دکمه‌ی اصلی aiogram؛ رنگ دستی ادمین > style صریح > رنگ خودکار. style="none" یعنی بی‌رنگ."""
+
+        def __init__(self, **kw):
+            try:
+                ov = _color_override(kw.get("text"), kw.get("callback_data"))
+                if ov is not None:
+                    kw["style"] = None if ov == "none" else ov
+                elif kw.get("style") == "none":
+                    kw["style"] = None
+                elif kw.get("style") is None:
+                    kw["style"] = _auto_style(kw.get("text"), kw.get("callback_data"))
+            except Exception:  # noqa: BLE001
+                kw.pop("style", None)
+            if kw.get("style") is None:
+                kw.pop("style", None)
+            super().__init__(**kw)
+
+
+_KB_STYLE_BY_KEY = {"buy": "success", "my": "primary", "support": "primary", "wallet": "success", "account": "primary", "home": None}
+
+
+def kb_style_for(key, default=None):
+    """رنگ دکمه‌ی کیبورد پایین؛ اول رنگ دستی ادمین (kb:<key>)، بعد پیش‌فرض."""
+    try:
+        v = _color_map().get("kb:" + key)
+        if v == "none":
+            return None
+        if v in ("primary", "success", "danger"):
+            return v
+    except Exception:  # noqa: BLE001
+        pass
+    return default
+
+
+def kb_btn(text, style=None):
+    """دکمه‌ی کیبورد پایین؛ رنگ فقط وقتی اعمال می‌شود که کتابخانه پشتیبانی کند و ادمین روشن کرده باشد."""
+    if style and _KB_STYLE_OK and get_bool("btn_colors_on") and get_bool("btn_colors_kb"):
+        try:
+            return KeyboardButton(text=text, style=style)
+        except Exception:  # noqa: BLE001
+            pass
+    return KeyboardButton(text=text)
+
+
+def _strip_styles(markup):
+    """style را از همه‌ی دکمه‌های یک markup برمی‌دارد (برای ارسال مجدد بدون رنگ)."""
+    rows = getattr(markup, "inline_keyboard", None) or getattr(markup, "keyboard", None) or []
+    for row in rows:
+        for btn in row:
+            try:
+                if getattr(btn, "style", None) is not None:
+                    btn.__dict__["style"] = None
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _markup_has_style(markup):
+    rows = getattr(markup, "inline_keyboard", None) or getattr(markup, "keyboard", None) or []
+    return any(getattr(b, "style", None) for row in rows for b in row)
+
+
+try:
+    from aiogram.client.session.middlewares.base import BaseRequestMiddleware as _BRM
+    from aiogram.exceptions import TelegramBadRequest as _TBR
+
+    class ButtonStyleFallback(_BRM):
+        """اگر تلگرام به‌خاطر style پیام را رد کرد، یک‌بار بدون رنگ دوباره می‌فرستد."""
+
+        async def __call__(self, make_request, bot, method):
+            try:
+                return await make_request(bot, method)
+            except _TBR as e:
+                msg = str(e).lower()
+                markup = getattr(method, "reply_markup", None)
+                if (
+                    markup is None
+                    or "not modified" in msg
+                    or "not found" in msg
+                    or not _markup_has_style(markup)
+                ):
+                    raise
+                logging.warning("button style rejected, retrying without colors: %s", e)
+                _strip_styles(markup)
+                return await make_request(bot, method)
+
+except Exception as _e:  # noqa: BLE001
+    ButtonStyleFallback = None
+    logging.info("ButtonStyleFallback unavailable: %s", _e)
+
+logging.info("button colors: inline_style=%s keyboard_style=%s", _STYLE_OK, _KB_STYLE_OK)
+
+
+@dp.message(Command("btntest"), MainAdmin())
+async def cmd_btntest(message: types.Message):
+    """تست سریع رنگ دکمه‌ها (فقط ادمین اصلی)."""
+    try:
+        import aiogram as _ag
+
+        ver = getattr(_ag, "__version__", "?")
+    except Exception:  # noqa: BLE001
+        ver = "?"
+    b = InlineKeyboardButton
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [b(text="سبز", style="success", callback_data="noop") if _STYLE_OK else b(text="سبز", callback_data="noop"),
+             b(text="قرمز", style="danger", callback_data="noop") if _STYLE_OK else b(text="قرمز", callback_data="noop")],
+            [b(text="آبی", style="primary", callback_data="noop") if _STYLE_OK else b(text="آبی", callback_data="noop")],
+            [b(text="بدون رنگ", callback_data="noop")],
+        ]
+    )
+    await message.answer(
+        f"🎨 <b>تست دکمه‌های رنگی</b>\n\naiogram: <code>{ver}</code>\n"
+        f"شیشه‌ای: {'✅' if _STYLE_OK else '❌ (aiogram را آپدیت کن)'}\n"
+        f"کیبورد پایین: {'✅' if _KB_STYLE_OK else '❌'}\n"
+        f"سوییچ رنگ‌ها: {'روشن' if get_bool('btn_colors_on') else 'خاموش'}",
+        reply_markup=kb,
+    )
+
+
+# ---------------------------------------------------------------------------
+# پنل ادمین: انتخاب هر دکمه و تعیین رنگ آن  (🎨 رنگ دکمه‌ها)
+# ---------------------------------------------------------------------------
+_BC_SCOPES = [
+    ("kb", "⌨️ کیبورد پایین"),
+    ("main", "🏠 منوی اصلی"),
+    ("account", "👤 حساب کاربری"),
+    ("support", "🎧 پشتیبانی"),
+    ("svc", "📦 صفحه‌ی سرویس"),
+    ("deliv", "🎉 پیام تحویل سرویس"),
+    ("pay", "🛒 خرید و پرداخت"),
+    ("adm", "⚙️ پنل مدیریت"),
+]
+_BC_PAY = [
+    ("cb:main_buy", "🛒 مشاهده تعرفه و خرید"),
+    ("cb:buy_{id}", "🛒 دکمه‌ی هر پلن"),
+    ("cb:pay_with_wallet", "💳 پرداخت از کیف پول"),
+    ("cb:cs_ok", "✅ تأیید و پرداخت"),
+    ("cb:trial_request", "🎁 دریافت سرویس تست"),
+    ("cb:checkout_back", "⬅️ بازگشت به پرداخت"),
+]
+_BC_ADM = [
+    ("cb:admin_unanswered", "🔴 پاسخ داده نشده"),
+    ("cb:admin_answered", "🟢 پاسخ داده شده"),
+    ("cb:admin_confirm_{id}", "✅ تایید درخواست"),
+    ("cb:admin_reject_{id}", "❌ رد درخواست"),
+    ("cb:manage_user_{id}", "👤 مدیریت کاربر"),
+    ("cb:pm_{id}", "✉️ پیام به کاربر"),
+    ("cb:admin_sales_stats", "📊 آمار فروش"),
+    ("cb:admin_svcs", "📦 سرویس‌های فعال"),
+    ("cb:admin_users", "👥 کاربران"),
+    ("cb:admin_tickets", "🎫 تیکت‌ها"),
+    ("cb:admin_plans", "📦 پلن‌ها"),
+    ("cb:admin_codes", "🏷 کدهای تخفیف"),
+    ("cb:admin_broadcast_start", "📢 پیام همگانی"),
+    ("cb:rcp_home", "📬 بازارسال رسیدها"),
+    ("cb:diag_home", "🩺 عیب‌یابی"),
+    ("cb:lv_home", "🚪 خروج کاربران"),
+    ("cb:admin_logs", "🧾 لاگ فعالیت‌ها"),
+    ("cb:errlog_home", "🪵 لاگ خطاها"),
+    ("cb:host_home", "🛠 Railway و GitHub"),
+    ("cb:railway_usage", "📊 مصرف Railway"),
+    ("cb:ubh", "🎛 دکمه‌های کاربر"),
+    ("cb:aip", "🤖 هوش مصنوعی"),
+    ("cb:admin_backup", "🧰 بکاپ"),
+    ("cb:admin_settings", "⚙️ تنظیمات ربات"),
+]
+_BC_COLORS = {"b": ("primary", "🔵 آبی"), "g": ("success", "🟢 سبز"), "r": ("danger", "🔴 قرمز"), "n": ("none", "⚪ بی‌رنگ")}
+_BC_EMOJI = {"primary": "🔵", "success": "🟢", "danger": "🔴", "none": "⚪"}
+_BC_NAME = {"primary": "آبی", "success": "سبز", "danger": "قرمز", "none": "بی‌رنگ"}
+
+
+def _bc_items(scope):
+    """[(کلید رنگ، برچسب، callback یا None)] برای یک بخش."""
+    out = []
+    if scope == "kb":
+        for it in KB_ITEMS:
+            out.append((f"kb:{it['key']}", kb_label(it), None))
+        out.append(("kb:admin", BTN_ADMIN_KB, None))
+    elif scope in UB_ITEMS:
+        for it in UB_ITEMS[scope]:
+            lab = ub_label(scope, it)
+            if it.get("cb"):
+                out.append(("cb:" + it["cb"], lab, it["cb"]))
+            else:
+                out.append(("t:" + lab, lab, None))
+    elif scope == "pay":
+        out = [(k, lab, k[3:]) for k, lab in _BC_PAY]
+    elif scope == "adm":
+        out = [(k, lab, k[3:]) for k, lab in _BC_ADM]
+    return out
+
+
+def _bc_current(key, label, cb):
+    """(style یا 'none', دستی؟) رنگی که الان واقعاً روی دکمه می‌نشیند."""
+    v = _color_map().get(key)
+    if v in _VALID_STYLES:
+        return v, True
+    if key.startswith("kb:"):
+        d = kb_style_for(key[3:], _KB_STYLE_BY_KEY.get(key[3:], "primary"))
+    else:
+        d = _auto_style(label, cb)
+    return (d or "none"), False
+
+
+def _bc_save(key, val):
+    m = dict(_color_map())
+    if val is None:
+        m.pop(key, None)
+    else:
+        m[key] = val
+    set_setting("btn_color_map", json.dumps(m, ensure_ascii=False))
+
+
+def _bc_btn(text, cb, st):
+    """دکمه‌ی پیش‌نمایش: همان رنگی را دارد که کاربر می‌بیند."""
+    kw = dict(text=text[:60], callback_data=cb)
+    if _STYLE_OK:
+        kw["style"] = st if st in ("primary", "success", "danger") else "none"
+    return InlineKeyboardButton(**kw)
+
+
+@dp.callback_query(F.data == "bcol", MainAdmin())
+async def bc_home(call: types.CallbackQuery, state: FSMContext):
+    await call.answer()
+    await state.clear()
+    await _bc_home_view(call)
+
+
+async def _bc_home_view(call):
+    b = InlineKeyboardButton
+    rows = []
+    for i in range(0, len(_BC_SCOPES), 2):
+        rows.append([b(text=t, callback_data=f"bcs_{k}", style="none") if _STYLE_OK else b(text=t, callback_data=f"bcs_{k}") for k, t in _BC_SCOPES[i : i + 2]])
+    for key, lab in (("btn_colors_on", "رنگ دکمه‌های شیشه‌ای"), ("btn_colors_kb", "رنگ کیبورد پایین"), ("btn_colors_admin", "رنگ پنل مدیریت")):
+        on = get_bool(key)
+        rows.append([_bc_btn(f"{'✅ روشن' if on else '⛔ خاموش'} — {lab}", f"bctg_{key}", "success" if on else "danger")])
+    n = len(_color_map())
+    rows.append([_bc_btn(f"♻️ برگرداندن همه به رنگ خودکار ({n})", "bcreset", "danger")]) if n else None
+    rows.append([b(text="🔙 بازگشت به پنل", callback_data="admin_home")])
+    await edit_or_send(
+        call,
+        "🎨 <b>رنگ دکمه‌ها</b>\n━━━━━━━━━━━━━━━\n"
+        "بخش مورد نظر را انتخاب کن، بعد روی هر دکمه بزن و رنگش را عوض کن.\n\n"
+        "🔵 آبی  ·  🟢 سبز  ·  🔴 قرمز  ·  ⚪ بی‌رنگ\n"
+        f"🎯 رنگ‌های دستی ثبت‌شده: <b>{n}</b>\n\n"
+        "ℹ️ دکمه‌هایی که رنگ دستی ندارند، خودکار رنگ می‌گیرند.",
+        InlineKeyboardMarkup(inline_keyboard=[r for r in rows if r]),
+    )
+
+
+@dp.callback_query(F.data.startswith("bctg_"), MainAdmin())
+async def bc_toggle(call: types.CallbackQuery, state: FSMContext):
+    key = call.data[5:]
+    if key in ("btn_colors_on", "btn_colors_kb", "btn_colors_admin"):
+        set_setting(key, "0" if get_bool(key) else "1")
+    await call.answer("✅ ذخیره شد")
+    await _bc_home_view(call)
+
+
+@dp.callback_query(F.data == "bcreset", MainAdmin())
+async def bc_reset(call: types.CallbackQuery, state: FSMContext):
+    set_setting("btn_color_map", "{}")
+    await call.answer("♻️ همه‌ی دکمه‌ها به رنگ خودکار برگشتند", show_alert=True)
+    await _bc_home_view(call)
+
+
+@dp.callback_query(F.data.startswith("bcs_"), MainAdmin())
+async def bc_scope(call: types.CallbackQuery):
+    await call.answer()
+    scope = call.data[4:]
+    title = dict(_BC_SCOPES).get(scope, scope)
+    items = _bc_items(scope)
+    rows = []
+    for i, (key, lab, cb) in enumerate(items):
+        st, manual = _bc_current(key, lab, cb)
+        rows.append([_bc_btn(("🎯 " if manual else "") + lab, f"bci_{scope}_{i}", st)])
+    rows.append([InlineKeyboardButton(text="🔙 بازگشت", callback_data="bcol")])
+    await edit_or_send(
+        call,
+        f"🎨 <b>{title}</b>\n━━━━━━━━━━━━━━━\n"
+        "رنگ هر دکمه همین‌جا نشان داده می‌شود. روی دکمه بزن تا رنگش را عوض کنی.\n"
+        "🎯 یعنی رنگ دستی ثبت شده؛ بقیه خودکارند.",
+        InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+
+
+@dp.callback_query(F.data.startswith("bci_"), MainAdmin())
+async def bc_item(call: types.CallbackQuery):
+    try:
+        _, scope, idx = call.data.split("_", 2)
+        _bc_items(scope)[int(idx)]
+    except (ValueError, IndexError):
+        await call.answer("این دکمه پیدا نشد.", show_alert=True)
+        return
+    await call.answer()
+    await _bc_item_view(call, scope, int(idx))
+
+
+async def _bc_item_view(call, scope, idx):
+    key, lab, cb = _bc_items(scope)[idx]
+    st, manual = _bc_current(key, lab, cb)
+    pick = [_bc_btn(txt, f"bcc_{scope}_{idx}_{c}", val) for c, (val, txt) in _BC_COLORS.items()]
+    auto_kw = dict(text="🔄 برگرداندن به خودکار", callback_data=f"bcc_{scope}_{idx}_a")
+    if _STYLE_OK:
+        auto_kw["style"] = "none"
+    rows = [
+        [pick[0], pick[1]],
+        [pick[2], pick[3]],
+        [InlineKeyboardButton(**auto_kw)],
+        [InlineKeyboardButton(text="🔙 بازگشت", callback_data=f"bcs_{scope}")],
+    ]
+    await edit_or_send(
+        call,
+        "🎨 <b>رنگ دکمه</b>\n━━━━━━━━━━━━━━━\n"
+        f"دکمه: <b>{esc(lab)}</b>\n"
+        f"رنگ فعلی: {_BC_EMOJI.get(st, '⚪')} <b>{_BC_NAME.get(st, 'بی‌رنگ')}</b> ({'دستی' if manual else 'خودکار'})\n\n"
+        "یکی از رنگ‌ها را انتخاب کن:",
+        InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+
+
+@dp.callback_query(F.data.startswith("bcc_"), MainAdmin())
+async def bc_set(call: types.CallbackQuery):
+    try:
+        _, scope, idx, c = call.data.split("_", 3)
+        key, lab, cb = _bc_items(scope)[int(idx)]
+    except (ValueError, IndexError):
+        await call.answer("این دکمه پیدا نشد.", show_alert=True)
+        return
+    if c == "a":
+        _bc_save(key, None)
+        await call.answer("🔄 خودکار شد")
+    elif c in _BC_COLORS:
+        _bc_save(key, _BC_COLORS[c][0])
+        await call.answer("✅ ذخیره شد")
+    else:
+        await call.answer()
+        return
+    await _bc_item_view(call, scope, int(idx))
+
+
+
+def _fx_kwargs():
+    if get_bool("celebrate_on"):
+        return {"message_effect_id": (get_setting("celebrate_effect") or "5046509860389126442").strip()}
+    return {}
+
+
+async def send_with_fx(method, **kw):
+    """ارسال با افکت جشن؛ اگر نسخه‌ی aiogram/تلگرام نپذیرفت، بدون افکت می‌فرستد."""
+    fx = _fx_kwargs()
+    if fx:
+        try:
+            return await method(**kw, **fx)
+        except TypeError:
+            pass
+        except TelegramBadRequest as e:
+            if "effect" not in str(e).lower():
+                raise
+        except Exception as e:  # noqa: BLE001
+            logging.info("effect send failed, retrying plain: %s", e)
+    return await method(**kw)
+
+
+# --- تم نوار حجم (انتخاب کاربر) ---
+BAR_THEMES = {
+    "sq": dict(ok="🟩", mid="🟨", bad="🟥", empty="⬜", name="🟩 مربعی رنگی"),
+    "ci": dict(ok="🟢", mid="🟡", bad="🔴", empty="⚪", name="🟢 دایره‌ای رنگی"),
+    "bl": dict(ok="▰", mid="▰", bad="▰", empty="▱", name="▰ ساده"),
+    "sh": dict(ok="█", mid="█", bad="█", empty="░", name="█ بلوکی"),
+}
+_BAR_THEME = contextvars.ContextVar("bar_theme", default="sq")
+
+
+def user_bar_theme(uid):
+    if not get_bool("bartheme_on"):
+        return "sq"
+    t = get_setting(f"bth_{uid}")
+    return t if t in BAR_THEMES else "sq"
+
+
+@dp.callback_query(F.data.regexp(r"^bth_\d+$"))
+async def bth_cycle(call: types.CallbackQuery):
+    cid = int(call.data.split("_")[1])
+    with SessionLocal() as s:
+        cfg = s.get(UserConfig, cid)
+        if cfg is None or cfg.user_id != call.from_user.id:
+            await call.answer("سرویس یافت نشد.", show_alert=True)
+            return
+    order = list(BAR_THEMES)
+    cur = user_bar_theme(call.from_user.id)
+    nxt = order[(order.index(cur) + 1) % len(order)]
+    set_setting(f"bth_{call.from_user.id}", nxt)
+    await call.answer(f"تم نوار: {BAR_THEMES[nxt]['name']}")
+    await _render_cfg_detail(call, cid, answered=True)
+
+
+# --- وضعیت سرویس از روی کش مصرف (بدون درخواست شبکه) ---
+def cached_usage(details, max_age=7200):
+    try:
+        url = find_sub_url(details or "")
+        if not url:
+            return None
+        hit = _usage_cache.get(url)
+        if hit and time.time() - hit[0] < max_age:
+            u = hit[1]
+            if u.get("ok") and u.get("has_info"):
+                return u
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def svc_status(left, u):
+    """(ایموجی وضعیت, درصد مصرف یا None)"""
+    pct = None
+    if u and u.get("total", 0) > 0:
+        pct = min(100, int(u["used"] * 100 / u["total"]))
+    if left is not None and left < 0:
+        return "🔴", pct
+    if pct is not None and pct >= 100:
+        return "🔴", pct
+    warn = get_int("usage_warn_percent") or 80
+    if (left is not None and left <= get_int("reminder_days")) or (pct is not None and pct >= warn):
+        return "🟡", pct
+    return "🟢", pct
+
+
+def _days_left(exp):
+    if not exp:
+        return None
+    try:
+        return (date.fromisoformat(exp) - today_iran()).days
+    except ValueError:
+        return None
+
+
+def _fit_label(text_, tail="", limit=64):
+    avail = limit - len(tail)
+    if len(text_) > avail:
+        text_ = text_[: max(1, avail - 1)] + "…"
+    return text_ + tail
+
+
+# --- مینی‌نمودار مصرف ۷ روز اخیر ---
+SPARKS = "▁▂▃▄▅▆▇█"
+
+
+def usage_hist_record(cid, u):
+    if not get_bool("usage_hist_on") or not u or not u.get("ok") or not u.get("has_info"):
+        return
+    try:
+        key = f"uh_{cid}"
+        raw = get_setting(key)
+        try:
+            d = json.loads(raw) if raw else {}
+        except ValueError:
+            d = {}
+        today = today_iran().isoformat()
+        now = time.time()
+        if today in d and now - float(d.get("_t", 0)) < 7200:
+            return
+        d[today] = int(u.get("used", 0))
+        d["_t"] = now
+        days = sorted(k for k in d if k != "_t")
+        for k in days[:-10]:
+            d.pop(k, None)
+        set_setting(key, json.dumps(d))
+    except Exception as e:  # noqa: BLE001
+        logging.info("usage hist record failed: %s", e)
+
+
+def usage_spark_text(cid):
+    if not get_bool("usage_hist_on"):
+        return ""
+    raw = get_setting(f"uh_{cid}")
+    if not raw:
+        return ""
+    try:
+        d = json.loads(raw)
+    except ValueError:
+        return ""
+    today = today_iran()
+    series = []
+    for i in range(6, -1, -1):
+        day = (today - timedelta(days=i)).isoformat()
+        prev = (today - timedelta(days=i + 1)).isoformat()
+        if day in d and prev in d:
+            delta = d[day] - d[prev]
+            series.append(d[day] if delta < 0 else delta)  # بعد از تمدید شمارنده صفر می‌شود
+        else:
+            series.append(None)
+    vals = [v for v in series if v is not None]
+    if len(vals) < 2:
+        return ""
+    mx = max(vals) or 1
+    chars = "".join("·" if v is None else SPARKS[min(7, int(v * 7 / mx))] for v in series)
+    return (
+        f"📈 <b>مصرف ۷ روز اخیر</b>\n<code>{chars}</code>\n"
+        f"بیشترین روز: {fmt_bytes(mx)} | میانگین: {fmt_bytes(sum(vals) / len(vals))}\n"
+    )
+
+
+# ---------------------------------------------------------------------------
+# «همه‌ی سرویس‌ها در یک نگاه»
+# ---------------------------------------------------------------------------
+@dp.callback_query(F.data == "svc_glance")
+async def svc_glance_handler(call: types.CallbackQuery):
+    await call.answer()
+    uid = call.from_user.id
+    await send_typing(call.bot, uid)
+    _BAR_THEME.set(user_bar_theme(uid))
+    with SessionLocal() as s:
+        configs = [
+            (c.id, c.config_name, c.expires_at, c.service_id, c.config_details)
+            for c in s.query(UserConfig).filter(UserConfig.user_id == uid).order_by(UserConfig.id).all()
+        ][:15]
+    if not configs:
+        await edit_or_send(call, "❌ فعلاً سرویس فعالی نداری.", back_home_markup())
+        return
+    sem = asyncio.Semaphore(5)
+
+    async def one(det):
+        url = find_sub_url(det or "") if get_bool("usage_on") else None
+        if not url:
+            return None
+        async with sem:
+            try:
+                u = await fetch_usage(url, timeout=5)
+            except Exception:  # noqa: BLE001
+                return None
+        if u.get("ok") and u.get("has_info"):
+            return u
+        return None
+
+    usages = await asyncio.gather(*(one(c[4]) for c in configs))
+    n_ok = n_soon = n_dead = 0
+    lines, renew_rows = [], []
+    b = InlineKeyboardButton
+    for (cid, name, exp, sid, _det), u in zip(configs, usages):
+        left = _days_left(exp)
+        em, pct = svc_status(left, u)
+        if em == "🟢":
+            n_ok += 1
+        elif em == "🟡":
+            n_soon += 1
+        else:
+            n_dead += 1
+        parts = []
+        if left is not None:
+            parts.append(f"⏳ {left} روز" if left >= 0 else "⏳ منقضی")
+        if u and u.get("total", 0) > 0:
+            parts.append(f"📊 {pct}٪ ({fmt_bytes(max(0, u['total'] - u['used']))} مانده)")
+        elif u:
+            parts.append("📊 نامحدود ♾")
+        ln = f"{em} <b>{esc(name or '')}</b>"
+        if parts:
+            ln += "\n" + " | ".join(parts)
+        if u and u.get("total", 0) > 0 and get_bool("bars_on"):
+            ln += "\n" + color_bar(pct, "used")
+        lines.append(ln)
+        if em != "🟢" and sid:
+            renew_rows.append([b(text=_fit_label(f"🔄 تمدید: {name or ''}"), callback_data=f"renew_{cid}")])
+    head = (
+        "🧭 <b>همه‌ی سرویس‌ها در یک نگاه</b>\n"
+        f"🟢 {n_ok} فعال  |  🟡 {n_soon} نزدیک پایان  |  🔴 {n_dead} تمام‌شده\n\n"
+    )
+    text_ = (head + "\n\n".join(lines))[:3900]
+    rows = renew_rows[:6]
+    rows.append([b(text="📦 سرویس‌های من", callback_data="my_services_callback")])
+    rows.append([b(text="🏠 منوی اصلی", callback_data="main_menu")])
+    await edit_or_send(call, text_, InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+# ---------------------------------------------------------------------------
+# تمدید خودکار از کیف پول
+# ---------------------------------------------------------------------------
+@dp.callback_query(F.data.regexp(r"^ar_\d+$"))
+async def ar_toggle(call: types.CallbackQuery):
+    cid = int(call.data.split("_")[1])
+    with SessionLocal() as s:
+        cfg = s.get(UserConfig, cid)
+        if cfg is None or cfg.user_id != call.from_user.id:
+            await call.answer("سرویس یافت نشد.", show_alert=True)
+            return
+        sid = cfg.service_id
+        exists = bool(sid and s.get(Service, sid))
+    if not get_bool("autorenew_on"):
+        await call.answer("تمدید خودکار فعلاً غیرفعال است.", show_alert=True)
+        return
+    if not exists:
+        await call.answer("تمدید خودکار برای این سرویس ممکن نیست (پلن دلخواه/حذف‌شده).", show_alert=True)
+        return
+    cur = get_setting(f"autorenew_{cid}") == "1"
+    set_setting(f"autorenew_{cid}", "0" if cur else "1")
+    await call.answer("♻️ تمدید خودکار خاموش شد." if cur else "♻️ تمدید خودکار روشن شد؛ از کیف پولت کم می‌شه.", show_alert=not cur)
+    await _render_cfg_detail(call, cid, answered=True)
+
+
+async def job_autorenew(bot):
+    if not get_bool("autorenew_on"):
+        return
+    days = max(0, get_int("autorenew_days"))
+    with SessionLocal() as s:
+        on_ids = set()
+        for (k,) in s.query(KV.key).filter(KV.key.like("autorenew\\_%", escape="\\"), KV.value == "1").all():
+            tail = k.split("_", 1)[1]
+            if tail.isdigit():
+                on_ids.add(int(tail))
+        if not on_ids:
+            return
+        rows = [
+            (c.id, c.user_id, c.config_name, c.service_id, c.expires_at)
+            for c in s.query(UserConfig)
+            .filter(UserConfig.service_id.isnot(None), UserConfig.expires_at.isnot(None))
+            .all()
+            if c.id in on_ids
+        ]
+    for cid, uid, name, sid, exp in rows:
+        left = _days_left(exp)
+        if left is None or left > days:
+            continue
+        if get_setting(f"arlast_{cid}") == exp:
+            continue
+        set_setting(f"arlast_{cid}", exp)  # قبل از اقدام ثبت می‌شود؛ برای یک انقضا هرگز دوبار تلاش نمی‌شود
+        co = compute_checkout(uid, {"service_id": sid, "renew_cfg_id": cid, "code": None})
+        if co is None:
+            continue
+        done, bal, req_id, req_type = False, 0, None, None
+        async with user_lock(uid):
+            with SessionLocal() as s:
+                user = get_or_create_user(s, uid, lock=True)
+                bal = user.balance or 0
+                if bal >= co["final"]:
+                    try:
+                        req = build_request(s, uid, co, True, "None")
+                    except ValueError:
+                        s.rollback()
+                        req = None
+                    if req is not None:
+                        user.balance = bal - co["final"]
+                        wlog(s, uid, bal, user.balance, "wallet_purchase", req.id)
+                        req_id, req_type = req.id, req.req_type
+                        s.commit()
+                        done = True
+        b = InlineKeyboardButton
+        if done:
+            await gsend(
+                bot, uid,
+                f"♻️ <b>تمدید خودکار انجام شد</b>\n📦 {esc(co['label'])}\n💰 {co['final']:,} تومان از کیف پولت کم شد.\n"
+                "درخواستت ثبت شد و به‌زودی تأیید می‌شه ✅",
+                status_markup(req_id),
+            )
+            try:
+                await notify_staff(
+                    bot,
+                    "♻️ (تمدید خودکار)\n" + request_caption(req_id, types.User(id=uid, is_bot=False, first_name=str(uid)), co, req_type, True),
+                    admin_request_markup(req_id),
+                )
+            except Exception as e:  # noqa: BLE001
+                logging.warning("autorenew staff notify failed: %s", e)
+        else:
+            await gsend(
+                bot, uid,
+                f"♻️ تمدید خودکار «{esc(name or '')}» انجام نشد: موجودی کیف پولت {bal:,} تومانه ولی {co['final']:,} تومان لازمه.\n"
+                "کیف پولت رو شارژ کن (تا فردا دوباره امتحان نمی‌کنم) یا دستی تمدید کن 👇",
+                InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [b(text="💳 شارژ کیف پول", callback_data="wallet_menu")],
+                        [b(text="🔄 تمدید دستی", callback_data=f"renew_{cid}")],
+                    ]
+                ),
+            )
+        await asyncio.sleep(0.1)
+
+
+# ---------------------------------------------------------------------------
+# هدیه دادن سرویس با کد هدیه (از کیف پول؛ گیرنده با /redeem اعتبار می‌گیرد)
+# ---------------------------------------------------------------------------
+@dp.callback_query(F.data == "gsvc_start")
+async def gsvc_start(call: types.CallbackQuery):
+    if not get_bool("gift_on"):
+        await call.answer("هدیه دادن فعلاً غیرفعال است.", show_alert=True)
+        return
+    await call.answer()
+    with SessionLocal() as s:
+        active = {c.key for c in s.query(Category).filter(Category.is_active.is_(True)).all()}
+        svcs = [
+            (x.id, x.name, x.price, x.category)
+            for x in s.query(Service).order_by(Service.category, Service.id).all()
+            if x.category in active and x.category != BTN_CAT
+        ]
+    b = InlineKeyboardButton
+    rows = [
+        [b(text=_fit_label(f"🎁 {cat_label(cat)} - {name} — {price:,} تومان"), callback_data=f"gsvc_pick_{sid}")]
+        for sid, name, price, cat in svcs[:30]
+    ]
+    rows.append([b(text="🏠 منوی اصلی", callback_data="main_menu")])
+    await edit_or_send(
+        call,
+        "🎁 <b>هدیه دادن سرویس</b>\n\nیه پلن انتخاب کن؛ مبلغش از کیف پولت کم می‌شه و یه <b>کد هدیه</b> می‌گیری. "
+        "هر کس کد رو با دستور <code>/redeem کد</code> بزنه، همون مبلغ اعتبار می‌گیره و می‌تونه پلن دلخواهش رو بخره.",
+        InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+
+
+@dp.callback_query(F.data.regexp(r"^gsvc_pick_\d+$"))
+async def gsvc_pick(call: types.CallbackQuery):
+    sid = int(call.data.split("_")[2])
+    with SessionLocal() as s:
+        svc = s.get(Service, sid)
+        user = s.get(User, call.from_user.id)
+        bal = (user.balance if user else 0) or 0
+        if svc is None:
+            await call.answer("این پلن دیگه موجود نیست.", show_alert=True)
+            return
+        name, price, cat = svc.name, svc.price or 0, svc.category
+    await call.answer()
+    b = InlineKeyboardButton
+    out = f"🎁 <b>{esc(cat_label(cat))} - {esc(name)}</b>\n💰 مبلغ هدیه: {price:,} تومان\n💳 موجودی تو: {bal:,} تومان\n\n"
+    rows = []
+    if bal >= price:
+        out += "تأیید کنی، مبلغ از کیف پولت کم و کد هدیه ساخته می‌شه."
+        rows.append([sbtn("✅ بخر و کد هدیه بساز", "success", callback_data=f"gsvc_buy_{sid}")])
+    else:
+        out += f"برای این هدیه {price - bal:,} تومان کم داری؛ اول کیف پولت رو شارژ کن."
+        rows.append([b(text="💳 شارژ کیف پول", callback_data="wallet_menu")])
+    rows.append([b(text="⬅️ انتخاب پلن دیگه", callback_data="gsvc_start")])
+    await edit_or_send(call, out, InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@dp.callback_query(F.data.regexp(r"^gsvc_buy_\d+$"))
+async def gsvc_buy(call: types.CallbackQuery):
+    if not get_bool("gift_on"):
+        await call.answer("هدیه دادن فعلاً غیرفعال است.", show_alert=True)
+        return
+    sid = int(call.data.split("_")[2])
+    uid = call.from_user.id
+    code = None
+    async with user_lock(uid):
+        with SessionLocal() as s:
+            svc = s.get(Service, sid)
+            if svc is None:
+                await call.answer("این پلن دیگه موجود نیست.", show_alert=True)
+                return
+            price, name = svc.price or 0, svc.name
+            user = get_or_create_user(s, uid, lock=True)
+            bal = user.balance or 0
+            if price <= 0 or bal < price:
+                await call.answer("موجودی کیف پولت کافی نیست.", show_alert=True)
+                return
+            for _ in range(8):
+                code = "GF" + secrets.token_hex(4).upper()
+                if not s.query(GiftCode.id).filter(GiftCode.code == code).first():
+                    break
+            s.add(
+                GiftCode(
+                    code=code, amount=price, max_uses=1, used_count=0, is_active=True,
+                    expires_at=(today_iran() + timedelta(days=max(1, get_int("gift_days")))).isoformat(),
+                )
+            )
+            user.balance = bal - price
+            wlog(s, uid, bal, user.balance, "gift_buy", code)
+            s.commit()
+    await call.answer("🎁 کد هدیه ساخته شد!")
+    link = f"https://t.me/{BOT_USERNAME}" if BOT_USERNAME else ""
+    share = (
+        f"🎁 یه هدیه برات دارم!\nکد هدیه: {code}\n"
+        + (f"توی این ربات {link} دستور /redeem {code} رو بزن تا اعتبار بگیری." if link else f"دستور /redeem {code} رو توی ربات بزن.")
+    )
+    b = InlineKeyboardButton
+    await edit_or_send(
+        call,
+        f"✅ <b>کد هدیه‌ات آماده‌ست</b>\n\n🎁 ارزش: {price:,} تومان ({esc(name)})\n🔑 کد: <code>{code}</code>\n"
+        f"⏳ اعتبار: {max(1, get_int('gift_days'))} روز | یک‌بار مصرف\n\n"
+        f"👇 این متن رو برای دوستت فوروارد کن:\n<code>{esc(share)}</code>",
+        InlineKeyboardMarkup(inline_keyboard=[[b(text="🏠 منوی اصلی", callback_data="main_menu")]]),
+    )
+
+
+# ---------------------------------------------------------------------------
+# مسیر راه‌اندازی کاربر جدید: دستگاه ← آموزش ← تست
+# ---------------------------------------------------------------------------
+ONB_DEVICES = {"android": "📱 اندروید", "ios": "🍎 آیفون", "windows": "💻 ویندوز", "mac": "🖥 مک"}
+
+
+def onboarding_needed(user_id):
+    with SessionLocal() as s:
+        u = s.get(User, user_id)
+        if u is not None and not u.is_new_user:
+            return False
+        return s.query(UserConfig.id).filter(UserConfig.user_id == user_id).first() is None
+
+
+@dp.callback_query(F.data == "onb_start")
+async def onb_start(call: types.CallbackQuery):
+    await call.answer()
+    b = InlineKeyboardButton
+    items = list(ONB_DEVICES.items())
+    rows = [[b(text=lbl, callback_data=f"onb_dev_{k}") for k, lbl in items[i : i + 2]] for i in range(0, len(items), 2)]
+    rows.append([b(text="🏠 منوی اصلی", callback_data="main_menu")])
+    await edit_or_send(
+        call, "🚀 <b>راه‌اندازی سریع</b> | قدم ۱ از ۳\n\nاز چه دستگاهی استفاده می‌کنی؟", InlineKeyboardMarkup(inline_keyboard=rows)
+    )
+
+
+@dp.callback_query(F.data.regexp(r"^onb_dev_(android|ios|windows|mac)$"))
+async def onb_device(call: types.CallbackQuery):
+    await call.answer()
+    k = call.data.split("_")[2]
+    guide = esc((get_setting(f"guide_{k}") or "").strip() or DEFAULTS.get(f"guide_{k}", ""))
+    b = InlineKeyboardButton
+    rows = [
+        [b(text="➡️ قدم ۳: تست سرویس", callback_data="onb_test")],
+        [b(text="⬅️ تغییر دستگاه", callback_data="onb_start")],
+        [b(text="🏠 منوی اصلی", callback_data="main_menu")],
+    ]
+    await edit_or_send(
+        call, "🚀 <b>راه‌اندازی سریع</b> | قدم ۲ از ۳\n\n" + guide, InlineKeyboardMarkup(inline_keyboard=rows)
+    )
+
+
+@dp.callback_query(F.data == "onb_test")
+async def onb_test(call: types.CallbackQuery):
+    await call.answer()
+    b = InlineKeyboardButton
+    rows = []
+    if trial_available(call.from_user.id):
+        out = "🚀 <b>راه‌اندازی سریع</b> | قدم ۳ از ۳\n\nیه سرویس تست رایگان بگیر و همین الان امتحان کن 🎁"
+        rows.append([sbtn("🎁 دریافت سرویس تست", "success", callback_data="trial_request")])
+    else:
+        out = "🚀 <b>راه‌اندازی سریع</b> | قدم ۳ از ۳\n\nپلن مناسبت رو انتخاب کن؛ بعد از پرداخت، سرویس در چند دقیقه تحویل می‌شه 🛒"
+        rows.append([sbtn("🛒 مشاهده تعرفه و خرید", "primary", callback_data="main_buy")])
+        if get_bool("pick_on"):
+            rows.append([b(text="🤔 نمی‌دونم کدوم رو بخرم؟", callback_data="pk_start")])
+    rows.append([b(text="🏠 منوی اصلی", callback_data="main_menu")])
+    await edit_or_send(call, out, InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+# ---------------------------------------------------------------------------
+# پیام زنده‌ی وضعیت سفارش (دریافت ← بررسی ← ساخت ← تحویل)
+# ---------------------------------------------------------------------------
+def pending_card(req_id, label, price, wallet=False):
+    if not get_bool("receipt_card_on"):
+        return ""
+    return (
+        "🧾 <b>رسید ثبت سفارش</b>\n"
+        f"🔢 شماره‌ی پیگیری: <code>SW-{req_id:06d}</code>\n"
+        f"📦 {esc(label)}\n"
+        f"💰 مبلغ: {price:,} تومان ({'کیف پول' if wallet else 'کارت‌به‌کارت'})\n"
+        f"📅 تاریخ ثبت: {jalali_today().strftime('%Y/%m/%d')}\n"
+        "🗓 تاریخ پایان سرویس: بعد از تحویل اعلام می‌شود"
+    )
+
+
+def live_render(stage, base, frame=None):
+    if stage == 1:
+        lines = "🟢 رسید دریافت شد\n⚪ بررسی\n⚪ تحویل"
+    elif stage == 2:
+        lines = "🟢 رسید دریافت شد\n🟡 در حال بررسی…\n⚪ تحویل"
+    elif stage == 3:
+        n = max(0, min(4, frame or 0))
+        lines = f"🟢 رسید دریافت شد\n🟢 بررسی شد\n🛠 در حال ساخت سرویس {'▰' * n}{'▱' * (4 - n)}"
+    elif stage == 4:
+        lines = "🟢 رسید دریافت شد\n🟢 بررسی شد\n🎉 <b>تحویل شد!</b> سرویست رو توی پیام بعدی گذاشتم 👇"
+    else:
+        lines = "🟢 رسید دریافت شد\n🔴 درخواست تأیید نشد (جزئیات توی پیام بعدی)"
+    return f"{base}\n\n{lines}"
+
+
+def live_register(req_id, msg, base):
+    if not get_bool("live_status_on") or msg is None:
+        return
+    try:
+        set_setting(
+            f"live_{req_id}",
+            json.dumps({"c": msg.chat.id, "m": msg.message_id, "b": base[:3000]}, ensure_ascii=False),
+        )
+    except Exception as e:  # noqa: BLE001
+        logging.info("live register failed: %s", e)
+
+
+def _live_info(req_id):
+    raw = get_setting(f"live_{req_id}")
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return None
+
+
+async def _live_edit(bot, req_id, info, stage, frame=None):
+    try:
+        await bot.edit_message_text(
+            chat_id=info["c"], message_id=info["m"], text=live_render(stage, info["b"], frame),
+            reply_markup=status_markup(req_id),
+        )
+    except TelegramBadRequest as e:
+        if "not modified" not in str(e).lower():
+            logging.info("live edit skipped: %s", e)
+    except Exception as e:  # noqa: BLE001
+        logging.info("live edit failed: %s", e)
+
+
+async def live_progress(bot, req_id):
+    await asyncio.sleep(8)
+    info = _live_info(req_id)
+    if not info:
+        return
+    with SessionLocal() as s:
+        r = s.get(Request, req_id)
+        if r is None or r.status != "unanswered":
+            return
+    await _live_edit(bot, req_id, info, 2)
+
+
+async def live_finish(bot, req_id, ok=True):
+    info = _live_info(req_id)
+    if not info:
+        return
+    try:
+        if ok:
+            for fr in range(1, 5):
+                await _live_edit(bot, req_id, info, 3, fr)
+                await asyncio.sleep(0.9)
+            await _live_edit(bot, req_id, info, 4)
+        else:
+            await _live_edit(bot, req_id, info, -1)
+    finally:
+        try:
+            set_setting(f"live_{req_id}", "")
+        except Exception:  # noqa: BLE001
+            pass
+
+
+# ---------------------------------------------------------------------------
+# فروش: ساعت تخفیف، برچسب پلن‌ها، آمار هفته، نوار باشگاه
+# ---------------------------------------------------------------------------
+def happy_percent_now():
+    if not get_bool("hh_on"):
+        return 0
+    h, a, z = now_iran().hour, get_int("hh_from"), get_int("hh_to")
+    inside = (a <= h < z) if a < z else (h >= a or h < z)
+    return get_int("hh_percent") if inside else 0
+
+
+def happy_line():
+    if not get_bool("hh_on"):
+        return ""
+    a, z = get_int("hh_from"), get_int("hh_to")
+    if happy_percent_now():
+        return f"⏰ ساعت تخفیف فعاله! {get_int('hh_percent')}٪ تخفیف تا ساعت {z}"
+    return f"⏰ ساعت تخفیف امروز: {a} تا {z} ({get_int('hh_percent')}٪ تخفیف)"
+
+
+def plan_tags(services, best):
+    """{service_id: برچسب}؛ services = [(id, name, price)]"""
+    tags = {}
+    if best is not None:
+        tags[best] = (get_setting("bestseller_label").strip() or "⭐ پرفروش")
+    if not get_bool("plan_tags_on"):
+        return tags
+    sized = [(sid, _plan_gb(name), price) for sid, name, price in services if _plan_gb(name) and price]
+    if len(sized) >= 2:
+        eco = min(sized, key=lambda t: (t[2] / t[1], t[0]))[0]
+        big = max(sized, key=lambda t: (t[1], -t[2]))[0]
+        eco_l = (get_setting("tag_eco_label").strip() or DEFAULTS["tag_eco_label"])
+        big_l = (get_setting("tag_big_label").strip() or DEFAULTS["tag_big_label"])
+        for sid, label in ((eco, eco_l), (big, big_l)):
+            tags[sid] = (tags[sid] + " " + label) if sid in tags else label
+    return tags
+
+
+def club_tier_bar(count):
+    """نوار پیشرفت تا سطح بعدی باشگاه (برچسب سطح فعلی ◂ نوار ▸ سطح بعدی)."""
+    tiers = sorted(LOYALTY_TIERS, key=lambda t: t[0])  # صعودی: برنزی، نقره‌ای، طلایی
+    cur = next((t for t in reversed(tiers) if count >= t[0]), None)
+    nxt = next((t for t in tiers if t[0] > count), None)
+    lo = cur[0] if cur else 0
+    if nxt is None:
+        return f"{cur[2] if cur else ''} ▰▰▰▰▰▰▰▰▰▰ (بالاترین سطح 🎉)\n"
+    span = max(1, nxt[0] - lo)
+    filled = max(0, min(10, round(10 * (count - lo) / span)))
+    left_lbl = cur[2] if cur else "شروع"
+    return f"{left_lbl} {'▰' * filled}{'▱' * (10 - filled)} {nxt[2]}\n"
+
+
+# ---------------------------------------------------------------------------
+# تخفیف بازگشت، تخفیف بعد از تست، کمیسیون نماینده
+# ---------------------------------------------------------------------------
+def make_comeback_code(uid):
+    with SessionLocal() as s:
+        code = make_personal_code(
+            s, get_int("rebuy_disc_percent") or 10, max(1, get_int("rebuy_disc_days") or 2), "RB"
+        )
+        s.commit()
+    return code
+
+
+async def job_trial_end(bot):
+    if not get_bool("trialend_on"):
+        return
+    today = today_iran()
+    since = (today - timedelta(days=3)).isoformat()
+    with SessionLocal() as s:
+        rows = [
+            (c.user_id, c.expires_at)
+            for c in s.query(UserConfig)
+            .filter(
+                UserConfig.service_id.is_(None), UserConfig.config_name == TRIAL_PLAN_NAME,
+                UserConfig.expires_at.isnot(None), UserConfig.expires_at <= today.isoformat(),
+                UserConfig.expires_at >= since,
+            )
+            .all()
+        ]
+    for uid, _exp in rows:
+        with SessionLocal() as s:
+            u = s.get(User, uid)
+            if u is None or not u.is_new_user or glog_has(s, uid, "trialend"):
+                continue
+            pct = get_int("trialend_percent") or 20
+            code = make_personal_code(s, pct, 1, "TE")
+            glog_add(s, uid, "trialend")
+            s.commit()
+        await gsend(
+            bot, uid,
+            f"⏰ سرویس تستت تموم شد. اگه راضی بودی، تا <b>۲۴ ساعت</b> آینده {pct}٪ تخفیف ویژه داری:\n"
+            f"🏷 <code>{code}</code>\nموقع پرداخت «🏷 کد تخفیف دارم» رو بزن.",
+            InlineKeyboardMarkup(inline_keyboard=[[sbtn("🛒 مشاهده تعرفه و خرید", "primary", callback_data="main_buy")]]),
+        )
+        await asyncio.sleep(0.1)
+
+
+_AGENT_NOTICE = {}
+
+
+def agent_commission(s, user, price):
+    """کمیسیون ثابت نماینده بابت هر خرید/تمدید زیرمجموعه (داخل همان تراکنش ثبت می‌شود)."""
+    if not get_bool("agent_on") or not user.referred_by or (price or 0) <= 0:
+        return
+    amt = get_int(f"agc_{user.referred_by}")
+    if amt <= 0:
+        return
+    ref = s.get(User, user.referred_by, with_for_update=True)
+    if ref is None:
+        return
+    b0 = ref.balance or 0
+    ref.balance = min(MAX_BALANCE, b0 + amt)
+    wlog(s, ref.user_id, b0, ref.balance, "agent_commission", user.user_id)
+    _AGENT_NOTICE[user.user_id] = (ref.user_id, amt)
+
+
+@dp.message(Command("agent_add"), MainAdmin())
+async def agent_add_cmd(message: types.Message, command: CommandObject):
+    parts = (command.args or "").split()
+    if len(parts) != 2 or not parts[0].lstrip("-").isdigit() or not parts[1].isdigit() or int(parts[1]) <= 0:
+        await message.answer("استفاده: <code>/agent_add آیدی_عددی مبلغ_کمیسیون</code>\nمثال: <code>/agent_add 123456 15000</code>")
+        return
+    uid, amt = int(parts[0]), int(parts[1])
+    with SessionLocal() as s:
+        if s.get(User, uid) is None:
+            await message.answer("این کاربر در ربات پیدا نشد.")
+            return
+    set_setting(f"agc_{uid}", str(amt))
+    link = f"https://t.me/{BOT_USERNAME}?start=ref_{uid}" if BOT_USERNAME else ""
+    await message.answer(
+        f"✅ کاربر <code>{uid}</code> نماینده شد؛ کمیسیون هر خرید/تمدید زیرمجموعه: {amt:,} تومان.\n"
+        + (f"🔗 لینک نماینده: {link}" if link else "")
+    )
+    await gsend(
+        message.bot, uid,
+        f"💼 شما نماینده‌ی ما شدید! به‌ازای هر خرید و تمدید کسانی که با لینک اختصاصی‌تان بیایند، {amt:,} تومان کمیسیون به کیف پولتان اضافه می‌شود."
+        + (f"\n🔗 {link}" if link else ""),
+    )
+
+
+@dp.message(Command("agent_del"), MainAdmin())
+async def agent_del_cmd(message: types.Message, command: CommandObject):
+    arg = (command.args or "").strip()
+    if not arg.isdigit():
+        await message.answer("استفاده: <code>/agent_del آیدی_عددی</code>")
+        return
+    set_setting(f"agc_{int(arg)}", "0")
+    await message.answer("✅ نمایندگی حذف شد.")
+
+
+@dp.message(Command("agents"), MainAdmin())
+async def agents_cmd(message: types.Message):
+    with SessionLocal() as s:
+        agents = []
+        for k, v in s.query(KV.key, KV.value).filter(KV.key.like("agc\\_%", escape="\\")).all():
+            tail = k.split("_", 1)[1]
+            if tail.isdigit() and (v or "").isdigit() and int(v) > 0:
+                agents.append((int(tail), int(v)))
+        if not agents:
+            await message.answer("هنوز نماینده‌ای ثبت نشده. با <code>/agent_add آیدی مبلغ</code> اضافه کن.")
+            return
+        lines = ["💼 <b>نمایندگان</b>\n"]
+        for uid, amt in agents:
+            invited = s.query(func.count(User.user_id)).filter(User.referred_by == uid).scalar() or 0
+            earned = (
+                s.query(func.coalesce(func.sum(WalletTx.delta), 0))
+                .filter(WalletTx.user_id == uid, WalletTx.reason == "agent_commission")
+                .scalar()
+                or 0
+            )
+            lines.append(f"• <code>{uid}</code> | کمیسیون {amt:,} | زیرمجموعه {invited} | درآمد کل {int(earned):,} تومان")
+    await message.answer("\n".join(lines))
+
+
+# ---------------------------------------------------------------------------
+# ارقام فارسی در همه‌ی پیام‌ها (اختیاری)؛ داخل <code>، <pre>، لینک و @username دست نمی‌خورد
+# ---------------------------------------------------------------------------
+_FA_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
+_FA_SKIP = re.compile(
+    r"(<(?:code|pre)\b[^>]*>.*?</(?:code|pre)>|<a\b[^>]*>.*?</a>|<[^>]+>|https?://\S+|@\w+|SW-\d+)", re.S | re.I
+)
+
+
+def to_fa_text(s_):
+    parts = _FA_SKIP.split(s_)
+    return "".join(p if i % 2 else p.translate(_FA_DIGITS) for i, p in enumerate(parts))
+
+
+try:
+    from aiogram.client.session.middlewares.base import BaseRequestMiddleware
+
+    class FaDigitsMiddleware(BaseRequestMiddleware):
+        async def __call__(self, make_request, bot, method):
+            if get_bool("fa_digits_on"):
+                try:
+                    for attr in ("text", "caption"):
+                        v = getattr(method, attr, None)
+                        if isinstance(v, str) and v:
+                            setattr(method, attr, to_fa_text(v))
+                except Exception:  # noqa: BLE001
+                    pass
+            return await make_request(bot, method)
+
+except Exception as _e:  # noqa: BLE001
+    FaDigitsMiddleware = None
+    logging.info("FaDigitsMiddleware unavailable: %s", _e)
+
+
+# ---------------------------------------------------------------------------
+# مینی‌اپ وب وضعیت سرویس (Telegram WebApp)
+# ---------------------------------------------------------------------------
+def webapp_base():
+    """فقط با PUBLIC_URL صریح (https و دامنه‌ی معتبر)؛ حدس‌زدن آدرس باعث BUTTON_URL_INVALID می‌شد."""
+    v = os.environ.get("PUBLIC_URL", "").strip().rstrip("/")
+    if re.fullmatch(r"https://[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+(:\d+)?", v):
+        return v
+    return ""
+
+
+def webapp_url():
+    base = webapp_base()
+    return (base + "/app") if (base and WebAppInfo is not None and get_bool("webapp_on")) else ""
+
+
+def verify_init_data(init_data, max_age=86400):
+    try:
+        pairs = dict(parse_qsl(init_data, keep_blank_values=True))
+        h = pairs.pop("hash", None)
+        if not h:
+            return None
+        dcs = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
+        secret = hmac.new(b"WebAppData", TOKEN.encode(), hashlib.sha256).digest()
+        calc = hmac.new(secret, dcs.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(calc, h):
+            return None
+        if time.time() - int(pairs.get("auth_date", "0")) > max_age:
+            return None
+        return json.loads(pairs.get("user", "{}"))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+_wa_hits = {}
+
+WEBAPP_HTML = """<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>وضعیت سرویس‌ها</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+:root{--bg:#fff;--fg:#1c1c1e;--card:#f2f2f7;--mut:#6d6d72;--ok:#34c759;--mid:#ffcc00;--bad:#ff3b30}
+@media(prefers-color-scheme:dark){:root{--bg:#1c1c1e;--fg:#fff;--card:#2c2c2e;--mut:#9a9aa0}}
+body{margin:0;padding:14px;font-family:system-ui,-apple-system,Tahoma,sans-serif;background:var(--tg-theme-bg-color,var(--bg));color:var(--tg-theme-text-color,var(--fg))}
+h1{font-size:18px;margin:4px 0 12px}.card{background:var(--tg-theme-secondary-bg-color,var(--card));border-radius:14px;padding:12px 14px;margin-bottom:10px}
+.row{display:flex;justify-content:space-between;align-items:center;gap:8px}.name{font-weight:600}.mut{color:var(--tg-theme-hint-color,var(--mut));font-size:13px;margin-top:6px}
+.bar{height:10px;border-radius:6px;background:rgba(128,128,128,.25);overflow:hidden;margin-top:8px}.bar>i{display:block;height:100%;border-radius:6px}
+.dot{width:12px;height:12px;border-radius:50%;display:inline-block}button{width:100%;padding:12px;border:0;border-radius:12px;font-size:15px;background:var(--tg-theme-button-color,#2481cc);color:var(--tg-theme-button-text-color,#fff)}
+</style></head><body><h1>📡 وضعیت سرویس‌های من</h1><div id="list">در حال بارگذاری…</div><button id="r">🔄 به‌روزرسانی</button>
+<script>
+const tg=window.Telegram&&Telegram.WebApp;if(tg){tg.ready();tg.expand();}
+const col={ok:'var(--ok)',mid:'var(--mid)',bad:'var(--bad)'};
+async function load(){const L=document.getElementById('list');
+try{const r=await fetch('/app/api',{method:'POST',body:(tg&&tg.initData)||''});
+if(!r.ok){L.textContent=r.status==429?'کمی صبر کن و دوباره بزن.':'دسترسی نامعتبر؛ از داخل ربات باز کن.';return;}
+const d=await r.json();L.textContent='';
+if(!d.items.length){L.textContent='سرویس فعالی نداری.';return;}
+d.items.forEach(it=>{const c=document.createElement('div');c.className='card';
+const top=document.createElement('div');top.className='row';
+const n=document.createElement('span');n.className='name';n.textContent=it.name;
+const dot=document.createElement('span');dot.className='dot';dot.style.background=col[it.state];
+top.appendChild(n);top.appendChild(dot);c.appendChild(top);
+const m=document.createElement('div');m.className='mut';
+m.textContent=(it.left===null?'':(it.left>=0?it.left+' روز مانده':'منقضی'))+(it.exp?' | پایان: '+it.exp:'');c.appendChild(m);
+if(it.pct!==null){const b=document.createElement('div');b.className='bar';const i=document.createElement('i');
+i.style.width=it.pct+'%';i.style.background=col[it.pct>=90?'bad':(it.pct>=70?'mid':'ok')];b.appendChild(i);c.appendChild(b);
+const u=document.createElement('div');u.className='mut';u.textContent=it.used+' از '+it.total+' ('+it.pct+'٪)';c.appendChild(u);}
+else if(it.used){const u=document.createElement('div');u.className='mut';u.textContent='مصرف: '+it.used+' (نامحدود)';c.appendChild(u);}
+L.appendChild(c);});
+}catch(e){L.textContent='خطا در بارگذاری.';}}
+document.getElementById('r').onclick=load;load();
+</script></body></html>"""
+
+
+async def webapp_page(request):
+    return web.Response(text=WEBAPP_HTML, content_type="text/html", headers={"Cache-Control": "no-store"})
+
+
+async def webapp_api(request):
+    try:
+        raw = (await request.read()).decode("utf-8", "ignore")[:4000]
+    except Exception:  # noqa: BLE001
+        return web.json_response({"error": "bad"}, status=400)
+    user = verify_init_data(raw)
+    if not user or not user.get("id"):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    uid = int(user["id"])
+    now = time.time()
+    if now - _wa_hits.get(uid, 0) < 3:
+        return web.json_response({"error": "slow down"}, status=429)
+    _wa_hits[uid] = now
+    if len(_wa_hits) > 5000:
+        _wa_hits.clear()
+    with SessionLocal() as s:
+        configs = [
+            (c.config_name, c.expires_at, c.config_details)
+            for c in s.query(UserConfig).filter(UserConfig.user_id == uid).order_by(UserConfig.id).all()
+        ][:20]
+    sem = asyncio.Semaphore(5)
+
+    async def one(det):
+        url = find_sub_url(det or "") if get_bool("usage_on") else None
+        if not url:
+            return None
+        async with sem:
+            try:
+                u = await fetch_usage(url, timeout=5)
+            except Exception:  # noqa: BLE001
+                return None
+        return u if (u.get("ok") and u.get("has_info")) else None
+
+    usages = await asyncio.gather(*(one(c[2]) for c in configs))
+    items = []
+    for (name, exp, _det), u in zip(configs, usages):
+        left = _days_left(exp)
+        em, pct = svc_status(left, u)
+        items.append(
+            dict(
+                name=name or "", left=left, exp=jalali_from_iso(exp) if exp else "",
+                state={"🟢": "ok", "🟡": "mid", "🔴": "bad"}[em], pct=pct,
+                used=fmt_bytes(u["used"]) if u else "", total=fmt_bytes(u["total"]) if (u and u.get("total", 0) > 0) else "",
+            )
+        )
+    return web.json_response({"items": items})
+
+
+# ---------------------------------------------------------------------------
+# دستورهای کوتاه و «درباره‌ی ربات»
+# ---------------------------------------------------------------------------
+async def apply_bot_profile(bot):
+    from aiogram.types import BotCommandScopeChat
+
+    base = [
+        BotCommand(command="start", description="🏠 منوی اصلی"),
+        BotCommand(command="buy", description="🛒 خرید سرویس"),
+        BotCommand(command="my", description="📦 سرویس‌های من"),
+        BotCommand(command="wallet", description="💳 کیف پول"),
+        BotCommand(command="status", description="🟢 وضعیت سرورها"),
+        BotCommand(command="support", description="🎧 پشتیبانی"),
+    ]
+    await bot.set_my_commands(base)
+    try:
+        await bot.set_my_commands(
+            base + [BotCommand(command="admin", description="⚙️ پنل ادمین")], scope=BotCommandScopeChat(chat_id=ADMIN_ID)
+        )
+    except Exception as e:  # noqa: BLE001
+        logging.info("admin command scope failed: %s", e)
+    if get_bool("about_on"):
+        desc = (get_setting("bot_description") or "").strip()[:512]
+        short = (get_setting("bot_short_description") or "").strip()[:120]
+        sig = hashlib.sha1((desc + "|" + short).encode()).hexdigest()
+        if get_setting("about_sig") != sig:  # فقط وقتی متن عوض شده؛ از محدودیت تلگرام جلوگیری می‌کند
+            try:
+                if desc:
+                    await bot.set_my_description(description=desc)
+                if short:
+                    await bot.set_my_short_description(short_description=short)
+                set_setting("about_sig", sig)
+            except Exception as e:  # noqa: BLE001
+                logging.info("set bot description failed: %s", e)
+
+
+# ---------------------------------------------------------------------------
+# خلاصه‌ی امروز برای ادمین (مقایسه با دیروز)
+# ---------------------------------------------------------------------------
+def _cmp(a, b_):
+    if b_ <= 0:
+        return "—" if a <= 0 else "🆕"
+    p = int((a - b_) * 100 / b_)
+    return f"▲ {p}٪" if p > 0 else (f"▼ {abs(p)}٪" if p < 0 else "▬ بدون تغییر")
+
+
+def admin_yday_block(n):
+    if not get_bool("admin_yday_on"):
+        return ""
+    try:
+        yj = (jalali_today() - timedelta(days=1)).strftime("%Y/%m/%d")
+        yi = (today_iran() - timedelta(days=1)).isoformat()
+        with SessionLocal() as s:
+            conds = (
+                Request.status == "answered", Request.req_type.in_(list(SALE_TYPES)), *_excl(),
+                Request.answered_at.like(f"{yj}%"),
+            )
+            y_rev = int(s.query(func.coalesce(func.sum(Request.price), 0)).filter(*conds).scalar() or 0)
+            y_cnt = int(s.query(func.count(Request.id)).filter(*conds).scalar() or 0)
+            y_new = int(s.query(func.count(User.user_id)).filter(User.joined_at == yi).scalar() or 0)
+            oldest = (
+                s.query(func.min(Request.created_iso))
+                .filter(Request.status == "unanswered", Request.req_type.in_(("buy", "renew", "charge")))
+                .scalar()
+            )
+        out = (
+            "\n\n📊 <b>مقایسه با دیروز</b>\n"
+            f"🛒 ارزش فروش: {n['day_rev']:,} (دیروز {y_rev:,}) {_cmp(n['day_rev'], y_rev)}\n"
+            f"🛒 سفارش: {n['day_sales']} (دیروز {y_cnt}) {_cmp(n['day_sales'], y_cnt)}\n"
+            f"👥 کاربر جدید: {n['new_today']} (دیروز {y_new}) {_cmp(n['new_today'], y_new)}"
+        )
+        if oldest:
+            try:
+                mins = int((now_iran().replace(tzinfo=None) - datetime.strptime(oldest, TS_FMT)).total_seconds() // 60)
+                out += f"\n⏳ قدیمی‌ترین رسید در انتظار: {fmt_minutes(max(1, mins))}"
+            except ValueError:
+                pass
+        return out
+    except Exception as e:  # noqa: BLE001
+        logging.warning("yday block failed: %s", e)
+        return ""
+
+
+# ---------------------------------------------------------------------------
+# زمان‌بندی v13
+# ---------------------------------------------------------------------------
+_v13_last = {"ar": 0.0, "te": 0.0}
+
+
+async def job_v13_tick(bot):
+    now = time.time()
+    if now - _v13_last["ar"] >= 900:
+        _v13_last["ar"] = now
+        try:
+            await job_autorenew(bot)
+        except Exception as e:  # noqa: BLE001
+            logging.error("autorenew job failed: %s", e)
+    if now - _v13_last["te"] >= 3600:
+        _v13_last["te"] = now
+        try:
+            await job_trial_end(bot)
+        except Exception as e:  # noqa: BLE001
+            logging.error("trial-end job failed: %s", e)
+
+
 # ---------------------------------------------------------------------------
 # وب‌سرور سلامت و اجرای ربات
 # ---------------------------------------------------------------------------
@@ -15579,19 +24807,15 @@ async def health_check(request):
 
 
 async def update_bot_commands(bot):
-    await bot.set_my_commands(
-        [
-            BotCommand(command="start", description="منوی اصلی"),
-            BotCommand(command="admin", description="پنل ادمین"),
-        ]
-    )
+    await apply_bot_profile(bot)
 
 
 async def run_web_server(app, port):
-    runner = web.AppRunner(app)
+    runner = web.AppRunner(app, access_log=None)  # مسیر /sms/<secret> در لاگ چاپ نشود
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
+    return runner
 
 
 async def with_retry(fn, *args, tries=8, **kw):
@@ -15606,9 +24830,1405 @@ async def with_retry(fn, *args, tries=8, **kw):
             await asyncio.sleep(min(30, 3 * (i + 1)))
 
 
+# ---------------------------------------------------------------------------
+# هوش مصنوعی (Gemini): چت آزاد، ادیت عکس با تأیید ادمین، تاریخچهٔ هر کاربر
+# کلید API فقط از متغیر محیطی GEMINI_API_KEY خوانده می‌شود (داخل دیتابیس/بکاپ نمی‌رود).
+# این بخش باید بعد از همهٔ handlerهای دیگر باشد تا فقط پیام‌های بی‌پاسخ را بگیرد.
+# ---------------------------------------------------------------------------
+import base64  # noqa: E402
+
+
+class AiLog(Base):
+    """تاریخچهٔ درخواست‌های AI هر کاربر. متن کوتاه می‌شود و عکس فقط با file_id تلگرام نگه داشته می‌شود (نه خود فایل)."""
+
+    __tablename__ = "ai_log"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(BigInteger, index=True)
+    kind = Column(String)  # chat | image
+    status = Column(String)  # done | pending | approved | rejected | failed
+    prompt = Column(Text)
+    file_id = Column(String)  # عکس اصلی کاربر
+    result_id = Column(String)  # عکس خروجی
+    cost = Column(Integer, default=0)
+    day = Column(String, index=True)
+    created_iso = Column(String)
+
+
+class AiDaily(Base):
+    """شمارندهٔ روزانهٔ مصرف AI به تفکیک کاربر (سبک و ماندگار؛ برای گزارش کلی حتی بعد از پاک‌شدن لاگ چت‌ها)."""
+
+    __tablename__ = "ai_daily"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    day = Column(String, index=True)
+    user_id = Column(BigInteger, index=True)
+    n_chat = Column(Integer, default=0)
+    n_img = Column(Integer, default=0)
+    n_voice = Column(Integer, default=0)
+
+
+_AI_DAILY_READY = {"ok": False}
+
+
+def _ai_daily_ensure():
+    """یک‌بار: اگر جدول خالی است، از لاگ‌های موجود پر می‌شود تا تاریخچهٔ قبلی از دست نرود."""
+    if _AI_DAILY_READY["ok"]:
+        return
+    try:
+        with SessionLocal() as s:
+            if not (s.query(func.count(AiDaily.id)).scalar() or 0):
+                rows = (
+                    s.query(AiLog.day, AiLog.user_id, AiLog.kind, func.count(AiLog.id))
+                    .filter(AiLog.status != "failed")
+                    .group_by(AiLog.day, AiLog.user_id, AiLog.kind)
+                    .all()
+                )
+                agg = {}
+                for day, uid, kind, n in rows:
+                    d = agg.setdefault((day, uid), [0, 0, 0])
+                    d[1 if kind == "image" else (2 if kind == "voice" else 0)] += int(n or 0)
+                for (day, uid), (c, i, v) in agg.items():
+                    s.add(AiDaily(day=day, user_id=uid, n_chat=c, n_img=i, n_voice=v))
+                s.commit()
+        _AI_DAILY_READY["ok"] = True
+    except Exception as e:  # noqa: BLE001
+        logging.warning("ai_daily backfill failed: %s", e)
+
+
+def _ai_daily_bump(uid, kind):
+    try:
+        day = today_iran().isoformat()
+        with SessionLocal() as s:
+            row = s.query(AiDaily).filter(AiDaily.day == day, AiDaily.user_id == uid).first()
+            if row is None:
+                row = AiDaily(day=day, user_id=uid, n_chat=0, n_img=0, n_voice=0)
+                s.add(row)
+            if kind == "image":
+                row.n_img = (row.n_img or 0) + 1
+            elif kind == "voice":
+                row.n_voice = (row.n_voice or 0) + 1
+            else:
+                row.n_chat = (row.n_chat or 0) + 1
+            s.commit()
+    except Exception as e:  # noqa: BLE001
+        logging.warning("ai_daily bump failed: %s", e)
+
+
+DEFAULTS.update({
+    "ai_on": "0", "ai_chat_on": "1", "ai_img_on": "0",
+    "ai_mode": "open",  # open | vpn
+    "ai_access": "all",  # all | buyers | admin
+    "ai_approval": "manual",  # manual | trusted | auto
+    "ai_daily_chat": "50", "ai_daily_img": "3", "ai_img_price": "0",
+    "ai_keep_days": "60", "ai_keep_chat_days": "7", "ai_hist_n": "10",
+    "ai_text_model": "gemini-flash-latest", "ai_text_fallback": "gemini-3.5-flash-lite", "ai_img_model": "gemini-3.1-flash-image",
+    "ai_sys_prompt": "", "ai_terms_on": "1",
+    "ai_voice_on": "1", "ai_daily_voice": "10",
+    "ai_receipt_on": "1", "ai_ticket_on": "1", "ai_kb": "",
+})
+WL_REASONS.update({"ai_image": "ساخت/ادیت عکس با هوش مصنوعی", "ai_refund": "بازگشت هزینهٔ عکس AI"})
+WL_GROUPS[-1] = (
+    "spend", "🛒", "خرید (سرویس/افزونه/کد هدیه/عکس AI)",
+    ("wallet_purchase", "wallet_addon", "gift_buy", "ai_image", "ai_refund"),
+)
+
+AI_BASES = ("https://generativelanguage.googleapis.com/v1beta", "https://generativelanguage.googleapis.com/v1")
+AI_SAFETY = (
+    "هرگز محتوای جنسی، خشونت شدید، محتوای مرتبط با کودکان، تروریسم، یا تغییر چهرهٔ افراد واقعی برای آسیب‌زدن به آن‌ها تولید نکن "
+    "و در این موارد مؤدبانه رد کن."
+)
+AI_PROMPT_OPEN = "تو یک دستیار هوشمند و مفید هستی. به زبان کاربر (پیش‌فرض فارسی) و کوتاه و روشن جواب بده. "
+AI_PROMPT_VPN = (
+    "تو دستیار ربات فروش VPN هستی. فقط به سؤال‌های مربوط به VPN، آموزش اتصال، خرید، تمدید و پشتیبانی جواب بده؛ "
+    "بقیه را مؤدبانه رد کن و بگو فقط در این زمینه کمک می‌کنی. فارسی و کوتاه جواب بده. "
+)
+_AI_HIST: dict = {}
+_AI_BUSY: set = set()
+_AI_PENDING_CONSENT: dict = {}
+_AI_SEM = None
+_AI_ALERT = {"t": 0.0}
+
+
+class AiError(Exception):
+    pass
+
+
+def ai_key():
+    return "".join(os.environ.get("GEMINI_API_KEY", "").split()).strip("\"'")
+
+
+async def _gemini_call(model, payload, fallback=None, timeout=60, tries=3):
+    """با خطای موقت (۵۰۳/۴۲۹/۵۰۰) چند بار دوباره تلاش می‌کند و بعد (اگر تعریف شده) مدل جایگزین را امتحان می‌کند."""
+    models = [model] + ([fallback] if fallback and fallback != model else [])
+    last = None
+    for mi, m in enumerate(models):
+        for attempt in range(tries):
+            try:
+                return await _gemini_once(m, payload, timeout)
+            except AiError as e:
+                last = e
+                s_ = str(e)
+                if not re.match(r"http (429|500|502|503|504)", s_):
+                    raise
+                if attempt < tries - 1:
+                    await asyncio.sleep(2)
+    raise last
+
+
+async def _gemini_once(model, payload, timeout=60):
+    global _AI_SEM
+    key = ai_key()
+    if not key:
+        raise AiError("no_key")
+    if _AI_SEM is None:
+        _AI_SEM = asyncio.Semaphore(4)
+    try:
+        return await _gemini_net(model, payload, timeout, key)
+    except (asyncio.TimeoutError, OSError) as e:
+        raise AiError(f"http 504: {type(e).__name__} (timeout {timeout}s)") from e
+
+
+async def _gemini_net(model, payload, timeout, key):
+    last = ""
+    async with _AI_SEM:
+        async with ClientSession(timeout=ClientTimeout(total=timeout)) as sess:
+            for i, base in enumerate(AI_BASES):
+                url = f"{base}/models/{model}:generateContent"
+                async with sess.post(url, json=payload, headers={"x-goog-api-key": key}) as r:
+                    status, body = r.status, await r.text()
+                if status in (400, 401) and ("API key not valid" in body or "UNSUPPORTED" in body or "UNAUTHENTICATED" in body):
+                    # کلیدهای جدید با پیشوند AQ. ممکن است به‌صورت Bearer لازم باشند
+                    async with sess.post(url, json=payload, headers={"Authorization": f"Bearer {key}"}) as r2:
+                        status, body = r2.status, await r2.text()
+                if status == 404 and i == 0:
+                    last = f"404 {body[:150]}"
+                    continue
+                if status != 200:
+                    m = re.search(r'"message":\s*"([^"]+)"', body)
+                    raise AiError(f"http {status}: {m.group(1) if m else body[:200]} (len={len(key)}, prefix={key[:3]})")
+                return json.loads(body)
+    raise AiError(last or "no response")
+
+
+def _ai_parts(resp):
+    cands = resp.get("candidates") or []
+    if not cands:
+        fb = (resp.get("promptFeedback") or {}).get("blockReason")
+        raise AiError(f"blocked:{fb or 'empty'}")
+    c = cands[0]
+    parts = (c.get("content") or {}).get("parts") or []
+    if not parts and c.get("finishReason") in ("SAFETY", "PROHIBITED_CONTENT", "IMAGE_SAFETY", "BLOCKLIST"):
+        raise AiError(f"blocked:{c.get('finishReason')}")
+    return parts
+
+
+def _ai_text(parts):
+    return "".join(p.get("text", "") for p in parts if p.get("text") and not p.get("thought")).strip()
+
+
+def _ai_image(parts):
+    for p in parts:
+        d = p.get("inlineData") or p.get("inline_data")
+        if d and d.get("data"):
+            return base64.b64decode(d["data"])
+    return None
+
+
+def _ai_sys_prompt():
+    custom = get_setting("ai_sys_prompt").strip()
+    base = custom or (AI_PROMPT_VPN if get_setting("ai_mode") == "vpn" else AI_PROMPT_OPEN)
+    caps = ""
+    if get_bool("ai_img_on"):
+        caps = (
+            " اگر کاربر ادیت یا ساخت عکس خواست، بگو: عکس را همراه با یک توضیح کوتاه (در کپشن) بفرستد، "
+            "مثلاً «پس‌زمینه را آبی کن»، تا ربات آن را انجام دهد. خودت نگو که نمی‌توانی عکس ویرایش کنی."
+        )
+    return base + caps + _ai_kb_block() + " " + AI_SAFETY
+
+
+def _ai_kb_block():
+    """پایگاه دانش VPN (متنی که ادمین از پنل می‌نویسد) برای جواب‌های دقیق."""
+    kb = get_setting("ai_kb").strip()
+    if not kb:
+        return ""
+    return (
+        "\n\n[اطلاعات مرجع فروشگاه]\n" + kb[:4000] + "\n[پایان اطلاعات مرجع]\n"
+        "برای سؤال‌های مربوط به خدمات و آموزش‌های فروشگاه فقط از همین اطلاعات مرجع جواب بده. "
+        "اگر جوابش در آن نیست، حدس نزن؛ بگو از بخش پشتیبانی تیکت بزنند. "
+    )
+
+
+def _ai_fmt(text_):
+    out = esc(text_)
+    return re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", out, flags=re.S)
+
+
+def _ai_is_buyer(uid):
+    with SessionLocal() as s:
+        return (
+            s.query(Request.id)
+            .filter(Request.user_id == uid, Request.status == "answered", Request.req_type.in_(SALE_TYPES))
+            .first()
+            is not None
+        )
+
+
+def _ai_count(uid, kind):
+    with SessionLocal() as s:
+        q = s.query(func.count(AiLog.id)).filter(AiLog.user_id == uid, AiLog.kind == kind, AiLog.day == today_iran().isoformat())
+        if kind == "chat":
+            q = q.filter(AiLog.status == "done")
+        else:
+            q = q.filter(AiLog.status.in_(["pending", "approved", "running", "done"]))
+        return int(q.scalar() or 0)
+
+
+def _ai_log(uid, kind, status, prompt="", file_id=None, cost=0):
+    _ai_daily_ensure()  # قبل از ثبت ردیف جدید، تا پر کردن اولیه دوبار نشمارد
+    with SessionLocal() as s:
+        row = AiLog(
+            user_id=uid, kind=kind, status=status, prompt=(prompt or "")[:500], file_id=file_id, cost=cost,
+            day=today_iran().isoformat(), created_iso=iso_now_minute(),
+        )
+        s.add(row)
+        s.commit()
+        rid = row.id
+    if status != "failed":
+        _ai_daily_bump(uid, kind)
+    return rid
+
+
+async def _ai_alert_admin(bot, why):
+    logging.warning("gemini error: %s", why)
+    if time.time() - _AI_ALERT["t"] < 3600:
+        return
+    _AI_ALERT["t"] = time.time()
+    try:
+        await bot.send_message(ADMIN_ID, f"⚠️ خطا در ارتباط با Gemini: <code>{esc(str(why)[:300])}</code>")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _ai_gate(uid):
+    """(مجاز؟, پیام برای کاربر یا None برای سکوت)"""
+    if not get_bool("ai_on"):
+        return False, None
+    if get_setting(f"aib_{uid}") == "1":
+        return False, "⛔ دسترسی شما به این بخش محدود شده است."
+    acc = get_setting("ai_access")
+    if acc == "admin" and not is_staff(uid):
+        return False, None
+    if acc == "buyers" and not is_staff(uid) and not _ai_is_buyer(uid):
+        return False, "این بخش برای مشتریانی که حداقل یک خرید داشته‌اند فعال است."
+    return True, None
+
+
+def _ai_terms_text():
+    return (
+        "🤖 <b>دستیار هوش مصنوعی</b>\n\n"
+        "قبل از شروع: برای جلوگیری از سوءاستفاده، درخواست‌ها (به‌ویژه ساخت و ادیت عکس) ممکن است توسط تیم پشتیبانی بررسی شود. "
+        f"متن‌ها و عکس‌ها حداکثر {max(1, get_int('ai_keep_days'))} روز نگه داشته و بعد پاک می‌شوند.\n"
+        "استفاده از محتوای غیرقانونی یا نامناسب ممنوع است و مسئولیتش با خود کاربر است."
+    )
+
+
+async def _ai_need_consent(message, uid, pending):
+    if not get_bool("ai_terms_on") or get_setting(f"aic_{uid}") == "1":
+        return False
+    _AI_PENDING_CONSENT[uid] = pending
+    await message.answer(
+        _ai_terms_text(),
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ قبول می‌کنم", callback_data="aic_ok")]]),
+    )
+    return True
+
+
+async def _ai_typing(bot, chat_id, stop):
+    while not stop.is_set():
+        try:
+            await bot.send_chat_action(chat_id, "typing")
+        except Exception:  # noqa: BLE001
+            return
+        try:
+            await asyncio.wait_for(stop.wait(), 4)
+        except asyncio.TimeoutError:
+            pass
+
+
+async def _ai_send_long(bot, chat_id, text_):
+    t = _ai_fmt(text_ or "…")
+    for i in range(0, len(t), 3900):
+        await bot.send_message(chat_id, t[i : i + 3900])
+
+
+async def ai_process_chat(message, uid, text_):
+    if not get_bool("ai_chat_on"):
+        return
+    limit = get_int("ai_daily_chat")
+    if limit > 0 and not is_staff(uid) and _ai_count(uid, "chat") >= limit:
+        await message.answer("⏳ سقف پیام‌های امروز شما در این بخش تمام شد؛ فردا دوباره امتحان کنید.")
+        return
+    if uid in _AI_BUSY:
+        await message.answer("⏳ هنوز جواب قبلی در حال آماده‌شدن است…")
+        return
+    _AI_BUSY.add(uid)
+    stop = asyncio.Event()
+    task = asyncio.create_task(_ai_typing(message.bot, message.chat.id, stop))
+    try:
+        n = max(1, get_int("ai_hist_n"))
+        hist = _AI_HIST.setdefault(uid, collections.deque(maxlen=2 * n))
+        contents = [{"role": r, "parts": [{"text": t}]} for r, t in hist] + [{"role": "user", "parts": [{"text": text_}]}]
+        payload = {"systemInstruction": {"parts": [{"text": _ai_sys_prompt()}]}, "contents": contents}
+        try:
+            resp = await _gemini_call(get_setting("ai_text_model"), payload, get_setting("ai_text_fallback"), timeout=20, tries=2)
+            out = _ai_text(_ai_parts(resp)) or "پاسخی دریافت نشد."
+        except AiError as e:
+            msg = str(e)
+            if msg.startswith("blocked"):
+                _ai_log(uid, "chat", "rejected", text_[:200])
+                await message.answer("این درخواست قابل انجام نبود.")
+            else:
+                _ai_log(uid, "chat", "failed", text_[:200])
+                await message.answer("الان نمی‌توانم جواب بدهم؛ کمی بعد دوباره امتحان کنید.")
+                await _ai_alert_admin(message.bot, msg)
+            return
+        except Exception as e:  # noqa: BLE001
+            _ai_log(uid, "chat", "failed", text_[:200])
+            await message.answer("الان نمی‌توانم جواب بدهم؛ کمی بعد دوباره امتحان کنید.")
+            await _ai_alert_admin(message.bot, f"{type(e).__name__}: {e}")
+            return
+        hist.append(("user", text_))
+        hist.append(("model", out))
+        _ai_log(uid, "chat", "done", text_[:200])
+        await _ai_send_long(message.bot, message.chat.id, out)
+    finally:
+        stop.set()
+        task.cancel()
+        _AI_BUSY.discard(uid)
+
+
+def _ai_refund(log_id):
+    """هزینهٔ عکس را (اگر کسر شده) به کیف پول برمی‌گرداند؛ فقط یک‌بار."""
+    with SessionLocal() as s:
+        row = s.get(AiLog, log_id, with_for_update=True)
+        if row is None or not (row.cost or 0):
+            return 0
+        amount, uid = int(row.cost), row.user_id
+        row.cost = 0
+        u = get_or_create_user(s, uid, lock=True)
+        b0 = u.balance or 0
+        u.balance = b0 + amount
+        wlog(s, uid, b0, u.balance, "ai_refund", log_id)
+        s.commit()
+        return amount
+
+
+async def ai_run_image(bot, log_id):
+    with SessionLocal() as s:
+        row = s.get(AiLog, log_id, with_for_update=True)
+        if row is None or row.status not in ("pending", "approved"):
+            return
+        uid, file_id, prompt = row.user_id, row.file_id, row.prompt or ""
+        row.status = "running"
+        s.commit()
+    try:
+        f = await bot.get_file(file_id)
+        buf = io.BytesIO()
+        await bot.download_file(f.file_path, destination=buf)
+        payload = {
+            "contents": [{"parts": [
+                {"text": prompt},
+                {"inline_data": {"mime_type": _ai_img_mime(buf.getvalue()), "data": base64.b64encode(buf.getvalue()).decode()}},
+            ]}],
+            "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]},
+        }
+        resp = await _gemini_call(get_setting("ai_img_model"), payload, timeout=60, tries=2)
+        parts = _ai_parts(resp)
+        img = _ai_image(parts)
+        if not img:
+            raise AiError("blocked:no_image")
+        sent = await bot.send_photo(uid, BufferedInputFile(img, filename="edit.png"), caption="✅ آماده شد.")
+        rid = sent.photo[-1].file_id if sent.photo else None
+        with SessionLocal() as s:
+            row = s.get(AiLog, log_id)
+            row.status, row.result_id = "done", rid
+            s.commit()
+    except Exception as e:  # noqa: BLE001
+        refunded = _ai_refund(log_id)
+        with SessionLocal() as s:
+            row = s.get(AiLog, log_id)
+            if row:
+                row.status = "failed"
+                s.commit()
+        msg = "این درخواست قابل انجام نبود." if str(e).startswith("blocked") else "ساخت عکس انجام نشد؛ کمی بعد دوباره امتحان کنید."
+        if refunded:
+            msg += f"\n💰 هزینه ({refunded:,} تومان) به کیف پول برگشت."
+        try:
+            await bot.send_message(uid, msg)
+        except Exception:  # noqa: BLE001
+            pass
+        if not str(e).startswith("blocked"):
+            await _ai_alert_admin(bot, e)
+
+
+def _ai_admin_kb(log_id):
+    b = InlineKeyboardButton
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [b(text="✅ تأیید", callback_data=f"aiap_{log_id}"), b(text="❌ رد", callback_data=f"aiar_{log_id}")],
+        [b(text="🚫 رد و محدود کردن کاربر", callback_data=f"aiab_{log_id}")],
+    ])
+
+
+async def ai_process_photo(message, uid, file_id, caption):
+    if not get_bool("ai_img_on"):
+        return
+    if not (caption or "").strip():
+        await message.answer("📷 عکس را همراه با توضیح بفرستید؛ مثلاً: «پس‌زمینه را آبی کن».")
+        return
+    limit = get_int("ai_daily_img")
+    if limit > 0 and not is_staff(uid) and _ai_count(uid, "image") >= limit:
+        await message.answer("⏳ سقف عکس‌های امروز شما تمام شد؛ فردا دوباره امتحان کنید.")
+        return
+    price = 0 if is_staff(uid) else max(0, get_int("ai_img_price"))
+    if price:
+        with SessionLocal() as s:
+            u = get_or_create_user(s, uid, lock=True)
+            b0 = u.balance or 0
+            if b0 < price:
+                s.rollback()
+                await message.answer(f"💰 هزینهٔ هر عکس {price:,} تومان است و موجودی کیف پول کافی نیست.")
+                return
+            u.balance = b0 - price
+            wlog(s, uid, b0, u.balance, "ai_image", "hold")
+            s.commit()
+    log_id = _ai_log(uid, "image", "pending", caption, file_id, price)
+    await message.answer("⏳ در حال پردازش…")
+    mode = get_setting("ai_approval")
+    auto = is_staff(uid) or mode == "auto" or (mode == "trusted" and _ai_is_buyer(uid))
+    if auto:
+        asyncio.create_task(ai_run_image(message.bot, log_id))
+        return
+    try:
+        await message.bot.send_photo(
+            ADMIN_ID, file_id,
+            caption=f"🖼 <b>درخواست ادیت عکس #{log_id}</b>\n👤 <code>{uid}</code>\n💬 {esc(caption[:600])}",
+            reply_markup=_ai_admin_kb(log_id),
+        )
+    except Exception as e:  # noqa: BLE001
+        logging.warning("ai admin notify failed: %s", e)
+
+
+# --- handlerهای کاربر (آخر از همه ثبت می‌شوند) ---
+@dp.callback_query(F.data == "aic_ok")
+async def ai_consent_ok(call: types.CallbackQuery):
+    uid = call.from_user.id
+    set_setting(f"aic_{uid}", "1")
+    await call.answer("✅ ثبت شد")
+    try:
+        await call.message.edit_reply_markup(reply_markup=None)
+    except Exception:  # noqa: BLE001
+        pass
+    pend = _AI_PENDING_CONSENT.pop(uid, None)
+    if not pend:
+        await call.message.answer("حالا می‌توانید پیام یا عکس بفرستید.")
+        return
+    if pend[0] == "text":
+        await ai_process_chat(call.message, uid, pend[1])
+    elif pend[0] == "voice":
+        await ai_process_voice(call.message, uid, pend[1], pend[2])
+    else:
+        await ai_process_photo(call.message, uid, pend[1], pend[2])
+
+
+@dp.message(StateFilter(None), F.photo)
+async def ai_photo_handler(message: types.Message):
+    uid = message.from_user.id
+    logging.info("ai photo from %s caption=%r on=%s img_on=%s", uid, (message.caption or "")[:40], get_setting("ai_on"), get_setting("ai_img_on"))
+    try:
+        ok, msg = _ai_gate(uid)
+        if not ok:
+            if msg:
+                await message.answer(msg)
+            return
+        if not get_bool("ai_img_on"):
+            await message.answer("ادیت عکس فعلاً غیرفعال است.")
+            return
+        fid = message.photo[-1].file_id
+        cap = message.caption or ""
+        if await _ai_need_consent(message, uid, ("photo", fid, cap)):
+            return
+        await ai_process_photo(message, uid, fid, cap)
+    except Exception as e:  # noqa: BLE001
+        logging.exception("ai photo handler failed")
+        await _ai_alert_admin(message.bot, f"photo handler {type(e).__name__}: {e}")
+        try:
+            await message.answer("الان نمی‌توانم این درخواست را انجام بدهم؛ کمی بعد دوباره امتحان کنید.")
+        except Exception:  # noqa: BLE001
+            pass
+
+
+@dp.message(StateFilter(None), F.text, ~F.text.startswith("/"), ~F.text.in_(MENU_TEXTS))
+async def ai_text_handler(message: types.Message):
+    uid = message.from_user.id
+    ok, msg = _ai_gate(uid)
+    if not ok:
+        if msg:
+            await message.answer(msg)
+        return
+    text_ = (message.text or "").strip()
+    if not text_:
+        return
+    if await _ai_need_consent(message, uid, ("text", text_)):
+        return
+    await ai_process_chat(message, uid, text_)
+
+
+# --- ویس: کاربر ویس می‌فرستد، Gemini می‌شنود و با ویس جواب می‌دهد ---
+AI_VOICE_MAX_SEC = 120
+
+
+async def _ai_action_loop(bot, chat_id, stop, action):
+    while not stop.is_set():
+        try:
+            await bot.send_chat_action(chat_id, action)
+        except Exception:  # noqa: BLE001
+            return
+        try:
+            await asyncio.wait_for(stop.wait(), 4)
+        except asyncio.TimeoutError:
+            pass
+
+
+async def ai_process_voice(message, uid, file_id, duration):
+    if not get_bool("ai_voice_on"):
+        return
+    if (duration or 0) > AI_VOICE_MAX_SEC:
+        await message.answer(f"🎙 ویس خیلی طولانی است؛ حداکثر {AI_VOICE_MAX_SEC} ثانیه بفرستید.")
+        return
+    limit = get_int("ai_daily_voice")
+    if limit > 0 and not is_staff(uid) and _ai_count(uid, "voice") >= limit:
+        await message.answer("⏳ سقف ویس‌های امروز شما تمام شد؛ فردا دوباره امتحان کنید.")
+        return
+    if uid in _AI_BUSY:
+        await message.answer("⏳ هنوز جواب قبلی در حال آماده‌شدن است…")
+        return
+    _AI_BUSY.add(uid)
+    stop = asyncio.Event()
+    task = asyncio.create_task(_ai_action_loop(message.bot, message.chat.id, stop, "typing"))
+    try:
+        buf = io.BytesIO()
+        await message.bot.download(file_id, destination=buf)
+        audio = buf.getvalue()
+        if not audio:
+            raise AiError("empty voice download")
+        n = max(1, get_int("ai_hist_n"))
+        hist = _AI_HIST.setdefault(uid, collections.deque(maxlen=2 * n))
+        user_parts = [
+            {"inlineData": {"mimeType": "audio/ogg", "data": base64.b64encode(audio).decode()}},
+            {"text": "این یک پیام صوتی از کاربر است. به محتوای آن جواب بده."},
+        ]
+        contents = [{"role": r, "parts": [{"text": t}]} for r, t in hist] + [{"role": "user", "parts": user_parts}]
+        sys_txt = _ai_sys_prompt()
+        payload = {"systemInstruction": {"parts": [{"text": sys_txt}]}, "contents": contents}
+        try:
+            resp = await _gemini_call(get_setting("ai_text_model"), payload, get_setting("ai_text_fallback"), timeout=40, tries=2)
+            out = _ai_text(_ai_parts(resp))
+            if not out:
+                raise AiError("empty voice answer")
+        except AiError as e:
+            if str(e).startswith("blocked"):
+                _ai_log(uid, "voice", "rejected", "(ویس)", file_id)
+                await message.answer("این درخواست قابل انجام نبود.")
+            else:
+                _ai_log(uid, "voice", "failed", "(ویس)", file_id)
+                await message.answer("الان نمی‌توانم جواب بدهم؛ کمی بعد دوباره امتحان کنید.")
+                await _ai_alert_admin(message.bot, str(e))
+            return
+        hist.append(("user", "(پیام صوتی کاربر)"))
+        hist.append(("model", out))
+        await _ai_send_long(message.bot, message.chat.id, out)
+        _ai_log(uid, "voice", "done", "(ویس)", file_id)
+    except Exception as e:  # noqa: BLE001
+        logging.exception("ai voice failed")
+        await _ai_alert_admin(message.bot, f"voice {type(e).__name__}: {e}")
+        try:
+            await message.answer("الان نمی‌توانم این ویس را پردازش کنم؛ کمی بعد دوباره امتحان کنید.")
+        except Exception:  # noqa: BLE001
+            pass
+    finally:
+        stop.set()
+        task.cancel()
+        _AI_BUSY.discard(uid)
+
+
+@dp.message(StateFilter(None), F.voice)
+async def ai_voice_handler(message: types.Message):
+    uid = message.from_user.id
+    try:
+        ok, msg = _ai_gate(uid)
+        if not ok:
+            if msg:
+                await message.answer(msg)
+            return
+        if not get_bool("ai_voice_on"):
+            await message.answer("ارسال ویس فعلاً غیرفعال است؛ لطفاً پیام متنی بفرستید.")
+            return
+        v = message.voice
+        if await _ai_need_consent(message, uid, ("voice", v.file_id, v.duration)):
+            return
+        await ai_process_voice(message, uid, v.file_id, v.duration)
+    except Exception as e:  # noqa: BLE001
+        logging.exception("ai voice handler failed")
+        await _ai_alert_admin(message.bot, f"voice handler {type(e).__name__}: {e}")
+
+
+# ---------------------------------------------------------------------------
+# ۱) خواندن خودکار رسید پرداخت (فقط برای کمک به ادمین؛ تأیید نهایی با ادمین است)
+# ---------------------------------------------------------------------------
+def _ai_json(text_):
+    t = re.sub(r"^```(?:json)?|```$", "", (text_ or "").strip(), flags=re.M).strip()
+    i, j = t.find("{"), t.rfind("}")
+    if i < 0 or j <= i:
+        raise AiError("bad json from model")
+    return json.loads(t[i : j + 1])
+
+
+def _ai_to_int(v):
+    d = re.sub(r"\D", "", str(v if v is not None else "").translate(DIGITS_FA))
+    return int(d) if d else None
+
+
+def _ai_img_mime(raw):
+    if raw[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    return "image/jpeg"
+
+
+AI_RECEIPT_PROMPT = (
+    "This is a photo or screenshot that a customer sent as proof of an Iranian bank card-to-card transfer (Persian text). "
+    "Read it and reply with ONE JSON object only, no other text, with these keys: "
+    "is_receipt (true/false: is this really a bank transfer or payment receipt), "
+    "status ('success' | 'failed' | 'unknown'), "
+    "amount (integer exactly as printed, digits only without separators, convert Persian digits to English; null if not visible), "
+    "unit ('toman' | 'rial' | 'unknown', as printed next to the amount), "
+    "date (string as printed or null), time (string as printed or null), "
+    "dest_card_last4 (last 4 digits of the destination card or account if visible, else null), "
+    "dest_name (receiver name if visible, else null), "
+    "ref (tracking or reference number if visible, else null), "
+    "notes (a short Persian note ONLY if something looks suspicious, edited, cropped or unreadable; otherwise empty string). "
+    "Never guess: use null when you are not sure."
+)
+
+
+def _ai_receipt_text(info, expected, req_id, kind="buy"):
+    """متن گزارش برای ادمین. (متن, هشدار-دارد؟)"""
+    ok_lines, warns = [], []
+    if not info.get("is_receipt"):
+        warns.append("عکس شبیه رسید بانکی نیست.")
+    amount = _ai_to_int(info.get("amount"))
+    unit = str(info.get("unit") or "unknown").lower()
+    if not expected:
+        warns.append("مبلغ سفارش نامشخص است؛ مقایسه انجام نشد.")
+    elif amount is None:
+        warns.append("مبلغ از روی عکس خوانده نشد.")
+    else:
+        if unit == "toman":
+            cands = {amount}
+        elif unit == "rial":
+            cands = {amount // 10} if amount % 10 == 0 else set()
+        else:
+            cands = {amount} | ({amount // 10} if amount % 10 == 0 else set())
+        shown = f"{amount:,} " + ("ریال" if unit == "rial" else "تومان" if unit == "toman" else "(واحد نامشخص)")
+        if expected in cands:
+            ok_lines.append(f"✅ مبلغ مطابق است: {expected:,} تومان")
+        else:
+            warns.append(f"مبلغ نمی‌خواند: در رسید {shown}، ولی انتظار {expected:,} تومان")
+    status = str(info.get("status") or "unknown").lower()
+    if status == "failed":
+        warns.append("وضعیت تراکنش در رسید «ناموفق» است.")
+    elif status == "success":
+        ok_lines.append("✅ تراکنش در رسید موفق است")
+    else:
+        ok_lines.append("▫️ وضعیت تراکنش مشخص نیست")
+    last4 = re.sub(r"\D", "", str(info.get("dest_card_last4") or "").translate(DIGITS_FA))[-4:]
+    mine = {re.sub(r"\D", "", c[0])[-4:] for c in _cards() if c and c[0]}
+    if last4 and mine:
+        if last4 in mine:
+            ok_lines.append(f"✅ کارت مقصد ****{last4} مطابق است")
+        else:
+            warns.append(f"کارت مقصد ****{last4} با کارت‌های شما نمی‌خواند")
+    extra = []
+    for label, key in (("تاریخ", "date"), ("ساعت", "time"), ("پیگیری", "ref")):
+        v = str(info.get(key) or "").strip()
+        if v:
+            extra.append(f"{label}: {v[:40]}")
+    note = str(info.get("notes") or "").strip()
+    if note:
+        warns.append("نکتهٔ AI: " + note[:200])
+    title = "شارژ کیف پول" if kind == "charge" else "سفارش"
+    head = f"🤖 <b>بررسی خودکار رسید</b> ({title} #{req_id})\n"
+    head += "⚠️ <b>نیاز به دقت بیشتر</b>\n" if warns else "✅ <b>همه‌چیز مطابق است</b>\n"
+    body = "\n".join(esc(x) for x in warns + ok_lines)
+    if extra:
+        body += "\n" + esc(" | ".join(extra))
+    return head + body + "\n<i>این بررسی خودکار است؛ تأیید نهایی با شماست.</i>", bool(warns)
+
+
+async def ai_check_receipt(bot, req_id, file_id, expected, kind="buy"):
+    if not get_bool("ai_receipt_on") or not ai_key():
+        return
+    try:
+        buf = io.BytesIO()
+        await bot.download(file_id, destination=buf)
+        raw = buf.getvalue()
+        if not raw or len(raw) > 6_000_000:
+            return
+        payload = {
+            "contents": [{"role": "user", "parts": [
+                {"inlineData": {"mimeType": _ai_img_mime(raw), "data": base64.b64encode(raw).decode()}},
+                {"text": AI_RECEIPT_PROMPT},
+            ]}],
+            "generationConfig": {"responseMimeType": "application/json", "temperature": 0},
+        }
+        resp = await _gemini_call(get_setting("ai_text_model"), payload, get_setting("ai_text_fallback"), timeout=45, tries=2)
+        info = _ai_json(_ai_text(_ai_parts(resp)))
+        text_, _warn = _ai_receipt_text(info, int(expected or 0), req_id, kind)
+    except Exception as e:  # noqa: BLE001
+        await _ai_alert_admin(bot, f"receipt check: {type(e).__name__}: {e}")
+        return
+    await notify_staff(bot, text_)
+
+
+# ---------------------------------------------------------------------------
+# ۲) پیش‌نویس جواب تیکت برای ادمین
+# ---------------------------------------------------------------------------
+_TK_DRAFTS: dict = {}
+_TK_BUSY: set = set()
+
+
+def ai_draft_rows(tid):
+    if not get_bool("ai_ticket_on") or not ai_key():
+        return []
+    return [[InlineKeyboardButton(text="🤖 پیش‌نویس جواب با AI", callback_data=f"tkd_{tid}")]]
+
+
+def _tk_context(tid):
+    with SessionLocal() as s:
+        t = s.get(Ticket, tid)
+        if t is None:
+            return None
+        uid = t.user_id
+        msgs = [
+            (m.sender, m.text, m.photo_id, m.voice_id)
+            for m in s.query(TicketMessage).filter(TicketMessage.ticket_id == tid).order_by(TicketMessage.id.desc()).limit(10).all()
+        ]
+        cfgs = [(c.config_name, c.expires_at) for c in s.query(UserConfig).filter(UserConfig.user_id == uid).order_by(UserConfig.id.desc()).limit(5).all()]
+        reqs = [(r.req_type, r.plan_name, r.status, r.created_at) for r in s.query(Request).filter(Request.user_id == uid).order_by(Request.id.desc()).limit(3).all()]
+    msgs.reverse()
+    return uid, msgs, cfgs, reqs
+
+
+async def _tk_download(bot, file_id, limit=4_000_000):
+    try:
+        buf = io.BytesIO()
+        await bot.download(file_id, destination=buf)
+        raw = buf.getvalue()
+        return raw if raw and len(raw) <= limit else None
+    except Exception as e:  # noqa: BLE001
+        logging.info("ticket media download failed: %s", e)
+        return None
+
+
+async def ai_ticket_draft_text(bot, tid):
+    ctx = _tk_context(tid)
+    if ctx is None:
+        raise AiError("ticket not found")
+    uid, msgs, cfgs, reqs = ctx
+    lines = []
+    for sender, body, photo, voice in msgs:
+        who = "کاربر" if sender == "user" else "پشتیبان"
+        extra = (" [عکس پیوست]" if photo else "") + (" [ویس پیوست]" if voice else "")
+        lines.append(f"{who}: {(body or '').strip()[:800]}{extra}")
+    state_ = []
+    for name, exp in cfgs:
+        state_.append(f"سرویس «{name or '-'}» تا {exp or 'نامشخص'}")
+    for rt, plan, st, created in reqs:
+        state_.append(f"سفارش {rt or '-'} ({plan or '-'}) وضعیت {st or '-'} در {created or '-'}")
+    text_in = "گفتگوی تیکت (قدیمی به جدید):\n" + "\n".join(lines)
+    if state_:
+        text_in += "\n\nوضعیت کاربر در سیستم:\n" + "\n".join(state_)
+    text_in += "\n\nحالا پیش‌نویس جواب پشتیبان به آخرین پیام کاربر را بنویس."
+    parts = [{"text": text_in}]
+    last_photo = next((p for sdr, _b, p, _v in reversed(msgs) if sdr == "user" and p), None)
+    last_voice = next((v for sdr, _b, _p, v in reversed(msgs) if sdr == "user" and v), None)
+    if last_photo:
+        raw = await _tk_download(bot, last_photo)
+        if raw:
+            parts.append({"inlineData": {"mimeType": _ai_img_mime(raw), "data": base64.b64encode(raw).decode()}})
+    if last_voice:
+        raw = await _tk_download(bot, last_voice)
+        if raw:
+            parts.append({"inlineData": {"mimeType": "audio/ogg", "data": base64.b64encode(raw).decode()}})
+    sys_txt = (
+        "تو دستیار پشتیبانی یک فروشگاه VPN هستی و برای ادمین «پیش‌نویس جواب» می‌نویسی. "
+        "جواب را فارسی، کوتاه، مؤدبانه و محاوره‌ای بنویس تا ادمین بتواند مستقیم برای کاربر بفرستد. "
+        "فقط خودِ متن جواب را بنویس؛ بدون توضیح اضافه و بدون مارکداون. "
+        "فقط از اطلاعات همین گفتگو، وضعیت کاربر و اطلاعات مرجع استفاده کن؛ اگر اطلاعات کافی نیست حدس نزن، "
+        "سؤال لازم را از کاربر بپرس یا بنویس که بررسی می‌کنید. "
+        "هرگز قول بازگشت پول، تخفیف یا زمان مشخص نده."
+        + _ai_kb_block()
+    )
+    payload = {"systemInstruction": {"parts": [{"text": sys_txt}]}, "contents": [{"role": "user", "parts": parts}]}
+    resp = await _gemini_call(get_setting("ai_text_model"), payload, get_setting("ai_text_fallback"), timeout=45, tries=2)
+    out = _ai_text(_ai_parts(resp))
+    if not out:
+        raise AiError("empty draft")
+    return out[:3000]
+
+
+@dp.callback_query(F.data.regexp(r"^tkd_\d+$"), Staff())
+async def ai_ticket_draft(call: types.CallbackQuery):
+    tid = int(call.data.split("_")[1])
+    if not ai_key():
+        await call.answer("GEMINI_API_KEY تنظیم نشده است.", show_alert=True)
+        return
+    if tid in _TK_BUSY:
+        await call.answer("⏳ پیش‌نویس در حال ساخت است…")
+        return
+    await call.answer("در حال نوشتن پیش‌نویس…")
+    _TK_BUSY.add(tid)
+    try:
+        draft = await ai_ticket_draft_text(call.bot, tid)
+    except Exception as e:  # noqa: BLE001
+        await _ai_alert_admin(call.bot, f"ticket draft: {type(e).__name__}: {e}")
+        await call.message.answer("⚠️ ساخت پیش‌نویس انجام نشد؛ کمی بعد دوباره امتحان کنید یا دستی جواب بدهید.")
+        return
+    finally:
+        _TK_BUSY.discard(tid)
+    b = InlineKeyboardButton
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [b(text="✅ ارسال همین متن به کاربر", callback_data=f"tkds_{tid}")],
+        [b(text="✏️ جواب دستی", callback_data=f"ticket_reply_{tid}"), b(text="🔄 دوباره بنویس", callback_data=f"tkd_{tid}")],
+    ])
+    sent = await call.message.answer(
+        f"🤖 <b>پیش‌نویس جواب تیکت #{tid}</b>\n<i>قبل از ارسال بخوانید؛ برای ویرایش، متن را کپی کنید و «جواب دستی» بزنید.</i>\n\n{esc(draft)}",
+        reply_markup=kb,
+    )
+    if len(_TK_DRAFTS) > 300:
+        _TK_DRAFTS.clear()
+    _TK_DRAFTS[(sent.chat.id, sent.message_id)] = (tid, draft)
+
+
+@dp.callback_query(F.data.regexp(r"^tkds_\d+$"), Staff())
+async def ai_ticket_draft_send(call: types.CallbackQuery):
+    tid = int(call.data.split("_")[1])
+    key = (call.message.chat.id, call.message.message_id)
+    hit = _TK_DRAFTS.pop(key, None)
+    if not hit or hit[0] != tid:
+        await call.answer("این پیش‌نویس منقضی شده؛ دوباره بسازید.", show_alert=True)
+        return
+    draft = hit[1]
+    with SessionLocal() as s:
+        t = s.get(Ticket, tid)
+        if t is None:
+            await call.answer("تیکت یافت نشد.", show_alert=True)
+            return
+        uid = t.user_id
+        s.add(TicketMessage(ticket_id=tid, sender="staff", text=draft, created_at=get_current_jalali()))
+        s.commit()
+    b = InlineKeyboardButton
+    try:
+        await call.bot.send_message(
+            uid, f"💬 پاسخ پشتیبانی به تیکت #{tid}:\n\n{esc(draft)}",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[b(text="↩️ پاسخ به پشتیبانی", callback_data=f"ticket_ureply_{tid}")]]),
+        )
+    except Exception as e:  # noqa: BLE001
+        _TK_DRAFTS[key] = hit
+        await call.answer(f"ارسال به کاربر ناموفق بود: {err_text(e)}", show_alert=True)
+        return
+    log_action(call.from_user.id, f"پاسخ (پیش‌نویس AI) به تیکت #{tid}")
+    await call.answer("✅ ارسال شد")
+    try:
+        await call.message.edit_text(call.message.html_text + "\n\n✅ برای کاربر ارسال شد.", reply_markup=None)
+    except Exception:  # noqa: BLE001
+        try:
+            await call.message.edit_reply_markup(reply_markup=None)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+# --- تأیید/رد ادمین ---
+async def _ai_admin_mark(call, text_):
+    try:
+        await call.message.edit_caption(caption=(call.message.caption or "") + f"\n\n{text_}", reply_markup=None)
+    except Exception:  # noqa: BLE001
+        try:
+            await call.message.edit_reply_markup(reply_markup=None)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+@dp.callback_query(F.data.regexp(r"^aiap_\d+$"), MainAdmin())
+async def ai_approve(call: types.CallbackQuery):
+    lid = int(call.data.split("_")[1])
+    with SessionLocal() as s:
+        row = s.get(AiLog, lid, with_for_update=True)
+        if row is None or row.status != "pending":
+            await call.answer("این درخواست قبلاً بررسی شده است.", show_alert=True)
+            return
+        row.status = "approved"
+        s.commit()
+    await call.answer("در حال انجام…")
+    await _ai_admin_mark(call, "✅ تأیید شد")
+    asyncio.create_task(ai_run_image(call.bot, lid))
+
+
+async def _ai_reject(call, ban):
+    lid = int(call.data.split("_")[1])
+    with SessionLocal() as s:
+        row = s.get(AiLog, lid, with_for_update=True)
+        if row is None or row.status != "pending":
+            await call.answer("این درخواست قبلاً بررسی شده است.", show_alert=True)
+            return
+        row.status = "rejected"
+        uid = row.user_id
+        s.commit()
+    refunded = _ai_refund(lid)
+    if ban:
+        set_setting(f"aib_{uid}", "1")
+    log_action(call.from_user.id, f"رد درخواست عکس AI #{lid}" + (" و محدودکردن کاربر" if ban else ""))
+    await call.answer("رد شد.")
+    await _ai_admin_mark(call, "🚫 رد و کاربر محدود شد" if ban else "❌ رد شد")
+    msg = "این درخواست قابل انجام نبود."
+    if refunded:
+        msg += f"\n💰 هزینه ({refunded:,} تومان) به کیف پول برگشت."
+    try:
+        await call.bot.send_message(uid, msg)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+@dp.callback_query(F.data.regexp(r"^aiar_\d+$"), MainAdmin())
+async def ai_reject(call: types.CallbackQuery):
+    await _ai_reject(call, False)
+
+
+@dp.callback_query(F.data.regexp(r"^aiab_\d+$"), MainAdmin())
+async def ai_reject_ban(call: types.CallbackQuery):
+    await _ai_reject(call, True)
+
+
+# --- تاریخچهٔ هر کاربر ---
+AI_ST = {"done": "✅", "pending": "⏳", "approved": "🔄", "running": "🔄", "rejected": "❌", "failed": "⚠️"}
+
+
+@dp.callback_query(F.data.regexp(r"^aih_\d+$"), Perm("users"))
+async def ai_user_history(call: types.CallbackQuery):
+    await call.answer()
+    await _ai_hist_render(call, int(call.data.split("_")[1]))
+
+
+async def _ai_hist_render(call, uid):
+    with SessionLocal() as s:
+        rows = [
+            (r.id, r.kind, r.status, r.prompt, r.created_iso, r.file_id, r.cost)
+            for r in s.query(AiLog).filter(AiLog.user_id == uid).order_by(AiLog.id.desc()).limit(20).all()
+        ]
+        n_chat = s.query(func.count(AiLog.id)).filter(AiLog.user_id == uid, AiLog.kind == "chat").scalar() or 0
+        n_img = s.query(func.count(AiLog.id)).filter(AiLog.user_id == uid, AiLog.kind == "image").scalar() or 0
+        n_voice = s.query(func.count(AiLog.id)).filter(AiLog.user_id == uid, AiLog.kind == "voice").scalar() or 0
+    banned = get_setting(f"aib_{uid}") == "1"
+    out = (
+        f"🤖 <b>تاریخچهٔ AI کاربر</b> <code>{uid}</code>\n"
+        f"💬 چت: {n_chat} | 🖼 عکس: {n_img} | 🎙 ویس: {n_voice} (در بازهٔ نگهداری)\n"
+        f"وضعیت: {'🚫 محدود' if banned else '🟢 آزاد'}\n\n"
+    )
+    b = InlineKeyboardButton
+    kb = []
+    for lid, kind, st, prompt, iso, fid, cost in rows:
+        ico = "🖼" if kind == "image" else ("🎙" if kind == "voice" else "💬")
+        out += f"{AI_ST.get(st, st)} {ico} #{lid} | {iso}\n   {esc((prompt or '')[:90])}" + (f" | 💰{cost:,}" if cost else "") + "\n"
+        if kind in ("image", "voice") and fid and len(kb) < 9:
+            kb.append(b(text=f"{ico} #{lid}", callback_data=f"aiv_{lid}"))
+    if not rows:
+        out += "هنوز چیزی ثبت نشده."
+    rows_kb = [kb[i : i + 3] for i in range(0, len(kb), 3)]
+    rows_kb.append([b(text="✅ آزاد کردن AI" if banned else "🚫 محدود کردن AI", callback_data=f"aibt_{uid}")])
+    rows_kb.append([b(text="🔙 مدیریت کاربر", callback_data=f"manage_user_{uid}")])
+    await edit_or_send(call, out[:4000], InlineKeyboardMarkup(inline_keyboard=rows_kb))
+
+
+@dp.callback_query(F.data.regexp(r"^aibt_\d+$"), Perm("users"))
+async def ai_user_toggle(call: types.CallbackQuery):
+    uid = int(call.data.split("_")[1])
+    set_setting(f"aib_{uid}", "0" if get_setting(f"aib_{uid}") == "1" else "1")
+    log_action(call.from_user.id, f"تغییر محدودیت AI کاربر {uid}")
+    await call.answer("ثبت شد")
+    await _ai_hist_render(call, uid)
+
+
+@dp.callback_query(F.data.regexp(r"^aiv_\d+$"), Perm("users"))
+async def ai_view_item(call: types.CallbackQuery):
+    lid = int(call.data.split("_")[1])
+    with SessionLocal() as s:
+        r = s.get(AiLog, lid)
+        data = (r.file_id, r.result_id, r.prompt, r.user_id, r.kind) if r else None
+    if not data:
+        await call.answer("پیدا نشد.", show_alert=True)
+        return
+    await call.answer()
+    fid, rid, prompt, uid, kind = data
+    if kind == "voice":
+        try:
+            await call.bot.send_voice(call.from_user.id, fid, caption=f"🎙 #{lid} | ویس کاربر <code>{uid}</code>")
+        except Exception as e:  # noqa: BLE001
+            await call.message.answer(f"ارسال ویس ممکن نشد: {esc(str(e)[:150])}")
+        return
+    try:
+        await call.bot.send_photo(call.from_user.id, fid, caption=f"🖼 #{lid} | ورودی کاربر <code>{uid}</code>\n💬 {esc((prompt or '')[:600])}")
+        if rid:
+            await call.bot.send_photo(call.from_user.id, rid, caption=f"✅ خروجی #{lid}")
+    except Exception as e:  # noqa: BLE001
+        await call.message.answer(f"ارسال عکس ممکن نشد: {esc(str(e)[:150])}")
+
+
+# --- پنل تنظیمات AI (فقط ادمین اصلی) ---
+class AIState(StatesGroup):
+    waiting_value = State()
+
+
+AI_CHOICES = {
+    "ai_mode": [("open", "🌐 آزاد"), ("vpn", "🛡 فقط VPN و پشتیبانی")],
+    "ai_access": [("all", "همه کاربران"), ("buyers", "فقط دارای خرید"), ("admin", "فقط ادمین‌ها")],
+    "ai_approval": [("manual", "همیشه دستی"), ("trusted", "خودکار برای دارای خرید"), ("auto", "همه خودکار")],
+}
+AI_NUMS = {
+    "ai_daily_chat": ("پیام متنی در روز برای هر کاربر (۰ = نامحدود)", 0, 100000),
+    "ai_daily_img": ("عکس در روز برای هر کاربر (۰ = نامحدود)", 0, 1000),
+    "ai_img_price": ("قیمت هر عکس از کیف پول، تومان (۰ = رایگان)", 0, 10_000_000),
+    "ai_keep_days": ("روز نگهداری درخواست‌های عکس و تاریخچه", 1, 3650),
+    "ai_keep_chat_days": ("روز نگهداری لاگ چت‌ها", 1, 365),
+    "ai_hist_n": ("تعداد پیام‌های حافظهٔ گفتگو (در رم)", 1, 30),
+    "ai_daily_voice": ("ویس در روز برای هر کاربر (۰ = نامحدود)", 0, 1000),
+}
+AI_TEXTS = {"ai_kb": "پایگاه دانش VPN (آموزش اتصال، قیمت‌ها، مشکلات رایج؛ تا ۴۰۰۰ کاراکتر، برای پاک‌کردن: -)", "ai_text_model": "نام مدل متن", "ai_img_model": "نام مدل عکس", "ai_sys_prompt": "متن دستور سیستمی (خالی = پیش‌فرض بر اساس حالت)"}
+
+
+def _ai_panel_view():
+    b = InlineKeyboardButton
+    on = lambda k: "🟢" if get_bool(k) else "⚪️"  # noqa: E731
+    lab = lambda k: dict(AI_CHOICES[k]).get(get_setting(k), get_setting(k))  # noqa: E731
+    with SessionLocal() as s:
+        pend = s.query(func.count(AiLog.id)).filter(AiLog.kind == "image", AiLog.status == "pending").scalar() or 0
+        today = today_iran().isoformat()
+        n_chat = s.query(func.count(AiLog.id)).filter(AiLog.kind == "chat", AiLog.status == "done", AiLog.day == today).scalar() or 0
+        n_img = s.query(func.count(AiLog.id)).filter(AiLog.kind == "image", AiLog.status == "done", AiLog.day == today).scalar() or 0
+        top = (
+            s.query(AiLog.user_id, func.count(AiLog.id)).filter(AiLog.day == today)
+            .group_by(AiLog.user_id).order_by(func.count(AiLog.id).desc()).limit(3).all()
+        )
+    out = (
+        "🤖 <b>تنظیمات هوش مصنوعی</b>\n\n"
+        f"کلید API: {'✅ تنظیم شده' if ai_key() else '❌ GEMINI_API_KEY در Variables نیست'}\n"
+        f"📊 امروز: 💬 {n_chat} پیام | 🖼 {n_img} عکس | ⏳ در انتظار تأیید: {pend}\n"
+    )
+    if top:
+        out += "🔝 فعال‌ترین‌ها: " + " ، ".join(f"<code>{u}</code> ({c})" for u, c in top) + "\n"
+    out += (
+        f"\nحالت پاسخ: <b>{lab('ai_mode')}</b>\nدسترسی: <b>{lab('ai_access')}</b>\nتأیید عکس: <b>{lab('ai_approval')}</b>\n"
+        f"سقف روزانه: {get_int('ai_daily_chat')} پیام | {get_int('ai_daily_img')} عکس | قیمت عکس: {get_int('ai_img_price'):,}\n"
+        f"نگهداری: عکس/تاریخچه {get_int('ai_keep_days')} روز | چت {get_int('ai_keep_chat_days')} روز\n"
+        f"مدل متن: <code>{esc(get_setting('ai_text_model'))}</code>\nمدل عکس: <code>{esc(get_setting('ai_img_model'))}</code>\nسقف ویس: {get_int('ai_daily_voice')} | پایگاه دانش: {len(get_setting('ai_kb'))} کاراکتر"
+    )
+    kb = [
+        [b(text=f"{on('ai_on')} کل قابلیت", callback_data="aip_t_ai_on")],
+        [b(text=f"{on('ai_chat_on')} چت", callback_data="aip_t_ai_chat_on"), b(text=f"{on('ai_img_on')} ادیت عکس", callback_data="aip_t_ai_img_on")],
+        [b(text=f"{on('ai_voice_on')} قبول ویس (جواب متنی)", callback_data="aip_t_ai_voice_on")],
+        [b(text=f"{on('ai_receipt_on')} خواندن رسید", callback_data="aip_t_ai_receipt_on"), b(text=f"{on('ai_ticket_on')} پیش‌نویس تیکت", callback_data="aip_t_ai_ticket_on")],
+        [b(text=f"{on('ai_terms_on')} نمایش شرایط استفاده", callback_data="aip_t_ai_terms_on")],
+        [b(text="🔁 حالت پاسخ", callback_data="aip_c_ai_mode"), b(text="🔁 دسترسی", callback_data="aip_c_ai_access")],
+        [b(text="🔁 تأیید عکس", callback_data="aip_c_ai_approval")],
+    ]
+    nums = list(AI_NUMS)
+    for i in range(0, len(nums), 2):
+        kb.append([b(text="✏️ " + AI_NUMS[k][0].split(" (")[0][:28], callback_data=f"aip_n_{k}") for k in nums[i : i + 2]])
+    kb.append([b(text="✏️ مدل متن", callback_data="aip_s_ai_text_model"), b(text="✏️ مدل عکس", callback_data="aip_s_ai_img_model")])
+    kb.append([b(text="✏️ پایگاه دانش VPN", callback_data="aip_s_ai_kb")])
+    kb.append([b(text="✏️ دستور سیستمی", callback_data="aip_s_ai_sys_prompt")])
+    kb.append([b(text="📈 گزارش مصرف AI (روزانه و کلی)", callback_data="aig")])
+    kb.append([b(text="🔌 تست اتصال به Gemini", callback_data="aip_test")])
+    if pend:
+        kb.append([b(text=f"⏳ نمایش درخواست‌های در انتظار ({pend})", callback_data="aip_pend")])
+    kb.append([b(text="🔙 بازگشت به پنل", callback_data="admin_home")])
+    return out, InlineKeyboardMarkup(inline_keyboard=kb)
+
+
+@dp.callback_query(F.data == "aip", MainAdmin())
+async def ai_panel(call: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await call.answer()
+    text_, kb = _ai_panel_view()
+    await edit_or_send(call, text_, kb)
+
+
+@dp.callback_query(F.data.startswith("aip_t_"), MainAdmin())
+async def ai_panel_toggle(call: types.CallbackQuery):
+    key = call.data[len("aip_t_"):]
+    if key not in DEFAULTS or not key.startswith("ai_"):
+        await call.answer()
+        return
+    set_setting(key, "0" if get_bool(key) else "1")
+    log_action(call.from_user.id, f"تنظیم AI: {key}")
+    await call.answer("ثبت شد")
+    text_, kb = _ai_panel_view()
+    await edit_or_send(call, text_, kb)
+
+
+@dp.callback_query(F.data.startswith("aip_c_"), MainAdmin())
+async def ai_panel_cycle(call: types.CallbackQuery):
+    key = call.data[len("aip_c_"):]
+    opts = [v for v, _l in AI_CHOICES.get(key, [])]
+    if not opts:
+        await call.answer()
+        return
+    cur = get_setting(key)
+    set_setting(key, opts[(opts.index(cur) + 1) % len(opts)] if cur in opts else opts[0])
+    log_action(call.from_user.id, f"تنظیم AI: {key}")
+    await call.answer("ثبت شد")
+    text_, kb = _ai_panel_view()
+    await edit_or_send(call, text_, kb)
+
+
+@dp.callback_query(F.data.regexp(r"^aip_[ns]_"), MainAdmin())
+async def ai_panel_edit(call: types.CallbackQuery, state: FSMContext):
+    _, kind, key = call.data.split("_", 2)
+    if (kind == "n" and key not in AI_NUMS) or (kind == "s" and key not in AI_TEXTS):
+        await call.answer()
+        return
+    await call.answer()
+    await state.set_state(AIState.waiting_value)
+    await state.update_data(ai_key=key, ai_kind=kind)
+    label = AI_NUMS[key][0] if kind == "n" else AI_TEXTS[key]
+    hint = "یک عدد بفرست." if kind == "n" else "متن جدید را بفرست (برای بازگشت به پیش‌فرض: -)."
+    await edit_or_send(
+        call, f"✏️ <b>{esc(label)}</b>\nمقدار فعلی: <code>{esc(get_setting(key)[:300])}</code>\n\n{hint}",
+        InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 انصراف", callback_data="aip")]]),
+    )
+
+
+@dp.message(AIState.waiting_value, MainAdmin(), F.text)
+async def ai_panel_value(message: types.Message, state: FSMContext):
+    d = await state.get_data()
+    key, kind = d.get("ai_key"), d.get("ai_kind")
+    raw = (message.text or "").translate(DIGITS_FA).strip()
+    if kind == "n":
+        lo, hi = AI_NUMS[key][1], AI_NUMS[key][2]
+        raw = raw.replace(",", "").replace("،", "")
+        if not raw.isdigit() or not (lo <= int(raw) <= hi):
+            await message.answer(f"عدد نامعتبر است ({lo} تا {hi}).")
+            return
+        set_setting(key, int(raw))
+    else:
+        set_setting(key, "" if raw == "-" else (message.text or "").strip()[: (4000 if key == "ai_kb" else 2000)])
+        if raw == "-" and key in ("ai_text_model", "ai_img_model"):
+            set_setting(key, DEFAULTS[key])
+    await state.clear()
+    log_action(message.from_user.id, f"تنظیم AI: {key}")
+    text_, kb = _ai_panel_view()
+    await message.answer("✅ ذخیره شد.\n\n" + text_, reply_markup=kb)
+
+
+@dp.callback_query(F.data == "aip_test", MainAdmin())
+async def ai_panel_test(call: types.CallbackQuery):
+    await call.answer("در حال تست…")
+    key = ai_key()
+    head = f"🔌 <b>تست اتصال</b>\nکلید: {'طول ' + str(len(key)) + ' | شروع ' + esc(key[:3]) if key else '❌ تنظیم نشده'}\nمدل: <code>{esc(get_setting('ai_text_model'))}</code>\n\n"
+    try:
+        resp = await _gemini_call(get_setting("ai_text_model"), {"contents": [{"role": "user", "parts": [{"text": "فقط بنویس: سلام"}]}]})
+        out = head + "✅ موفق. پاسخ: " + esc(_ai_text(_ai_parts(resp))[:200])
+    except Exception as e:  # noqa: BLE001
+        out = head + "❌ <code>" + esc(str(e)[:700]) + "</code>"
+    await call.message.answer(out)
+
+
+@dp.callback_query(F.data == "aip_pend", MainAdmin())
+async def ai_panel_pending(call: types.CallbackQuery):
+    with SessionLocal() as s:
+        rows = [(r.id, r.user_id, r.file_id, r.prompt) for r in s.query(AiLog).filter(AiLog.kind == "image", AiLog.status == "pending").order_by(AiLog.id).limit(10).all()]
+    await call.answer(f"{len(rows)} مورد")
+    for lid, uid, fid, prompt in rows:
+        try:
+            await call.bot.send_photo(
+                call.from_user.id, fid,
+                caption=f"🖼 <b>درخواست ادیت عکس #{lid}</b>\n👤 <code>{uid}</code>\n💬 {esc((prompt or '')[:600])}",
+                reply_markup=_ai_admin_kb(lid),
+            )
+        except Exception as e:  # noqa: BLE001
+            logging.warning("ai pending resend failed: %s", e)
+
+
+# --- گزارش مصرف هوش مصنوعی (روزانه / دیروز / کلی) ---
+AI_RPT_PER_PAGE = 8
+AI_RPT_TITLES = {"t": "📅 امروز", "y": "🕘 دیروز", "a": "📊 کلی"}
+
+
+def _ai_rpt_day(scope):
+    if scope == "t":
+        return today_iran().isoformat()
+    if scope == "y":
+        return (today_iran() - timedelta(days=1)).isoformat()
+    return None
+
+
+def _ai_rpt_users(scope):
+    """[(uid, chat, img, voice)] مرتب‌شده بر اساس مجموع درخواست‌ها (بیشترین اول)."""
+    _ai_daily_ensure()
+    day = _ai_rpt_day(scope)
+    with SessionLocal() as s:
+        q = s.query(AiDaily.user_id, func.sum(AiDaily.n_chat), func.sum(AiDaily.n_img), func.sum(AiDaily.n_voice))
+        if day:
+            q = q.filter(AiDaily.day == day)
+        rows = q.group_by(AiDaily.user_id).all()
+    out = [(int(u), int(c or 0), int(i or 0), int(v or 0)) for u, c, i, v in rows]
+    out.sort(key=lambda r: (-(r[1] + r[2] + r[3]), r[0]))
+    return out
+
+
+def _ai_rpt_totals(rows):
+    return len(rows), sum(r[1] for r in rows), sum(r[2] for r in rows), sum(r[3] for r in rows)
+
+
+def _ai_rpt_jalali(iso):
+    try:
+        return jdatetime.date.fromgregorian(date=date.fromisoformat(iso)).strftime("%Y/%m/%d")
+    except Exception:  # noqa: BLE001
+        return iso or "-"
+
+
+def _ai_rpt_home_view():
+    b = InlineKeyboardButton
+    t_rows, y_rows, a_rows = _ai_rpt_users("t"), _ai_rpt_users("y"), _ai_rpt_users("a")
+    tn, tc, ti, tv = _ai_rpt_totals(t_rows)
+    yn, yc, yi, yv = _ai_rpt_totals(y_rows)
+    an, ac, ai_, av = _ai_rpt_totals(a_rows)
+    d7 = (today_iran() - timedelta(days=6)).isoformat()
+    with SessionLocal() as s:
+        first = s.query(func.min(AiDaily.day)).scalar()
+        u7 = s.query(func.count(func.distinct(AiDaily.user_id))).filter(AiDaily.day >= d7).scalar() or 0
+    out = (
+        "📈 <b>گزارش مصرف هوش مصنوعی</b>\n\n"
+        f"📅 <b>امروز</b> ({_ai_rpt_jalali(today_iran().isoformat())})\n"
+        f"👥 {tn} کاربر استفاده کردند\n"
+        f"💬 {tc} چت | 🖼 {ti} عکس | 🎙 {tv} ویس\n\n"
+        f"🕘 <b>دیروز</b>: 👥 {yn} کاربر | 💬 {yc} | 🖼 {yi} | 🎙 {yv}\n"
+        f"🗓 <b>۷ روز اخیر</b>: 👥 {u7} کاربر یکتا\n\n"
+        f"📊 <b>کلی</b>" + (f" (از {_ai_rpt_jalali(first)})" if first else "") + "\n"
+        f"👥 {an} کاربر تا حالا استفاده کرده‌اند\n"
+        f"💬 {ac} چت | 🖼 {ai_} عکس | 🎙 {av} ویس\n\n"
+        "برای دیدن اسم کاربران و تعداد درخواست هرکدام، یکی از لیست‌ها را باز کنید و روی کاربر بزنید."
+    )
+    kb = [
+        [b(text=f"📅 کاربران امروز ({tn})", callback_data="aig_t_1")],
+        [b(text=f"🕘 کاربران دیروز ({yn})", callback_data="aig_y_1")],
+        [b(text=f"📊 کاربران کلی ({an})", callback_data="aig_a_1")],
+        [b(text="♻️ بروزرسانی", callback_data="aig"), b(text="🔙 تنظیمات AI", callback_data="aip")],
+    ]
+    return out, InlineKeyboardMarkup(inline_keyboard=kb)
+
+
+@dp.callback_query(F.data == "aig", MainAdmin())
+async def ai_report_home(call: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await call.answer()
+    lv_clear_origin(call.from_user.id)
+    text_, kb = _ai_rpt_home_view()
+    await edit_or_send(call, text_, kb)
+
+
+@dp.callback_query(F.data.regexp(r"^aig_[tya]_\d+$"), MainAdmin())
+async def ai_report_list(call: types.CallbackQuery):
+    await call.answer()
+    _, scope, p = call.data.split("_")
+    page = max(1, int(p))
+    rows = _ai_rpt_users(scope)
+    total = len(rows)
+    pages = max(1, (total + AI_RPT_PER_PAGE - 1) // AI_RPT_PER_PAGE)
+    page = min(page, pages)
+    chunk = rows[(page - 1) * AI_RPT_PER_PAGE : page * AI_RPT_PER_PAGE]
+    names = {}
+    if chunk:
+        with SessionLocal() as s:
+            for u in s.query(User).filter(User.user_id.in_([r[0] for r in chunk])).all():
+                names[u.user_id] = user_display(u)
+    tn, tc, ti, tv = _ai_rpt_totals(rows)
+    day = _ai_rpt_day(scope)
+    head = f"{AI_RPT_TITLES[scope]}" + (f" ({_ai_rpt_jalali(day)})" if day else "")
+    out = (
+        f"🤖 <b>گزارش AI — {head}</b>\n"
+        f"👥 {tn} کاربر | 💬 {tc} | 🖼 {ti} | 🎙 {tv}\n"
+        f"صفحه {page} از {pages}\n\n"
+    )
+    b = InlineKeyboardButton
+    kb = []
+    start = (page - 1) * AI_RPT_PER_PAGE
+    for i, (uid, c, im, v) in enumerate(chunk, start=start + 1):
+        name = names.get(uid) or str(uid)
+        out += f"{i}. <code>{uid}</code> | {esc(name)}\n      💬 {c} | 🖼 {im} | 🎙 {v}\n"
+        kb.append([b(text=f"👤 {name[:24]} ({c + im + v})", callback_data=f"aigu_{scope}_{page}_{uid}")])
+    if not chunk:
+        out += "هنوز کسی استفاده نکرده."
+    nav = []
+    if page > 1:
+        nav.append(b(text="⬅️ قبلی", callback_data=f"aig_{scope}_{page - 1}"))
+    if page < pages:
+        nav.append(b(text="بعدی ➡️", callback_data=f"aig_{scope}_{page + 1}"))
+    if nav:
+        kb.append(nav)
+    kb.append([b(text="🔙 گزارش AI", callback_data="aig")])
+    await edit_or_send(call, out[:4000], InlineKeyboardMarkup(inline_keyboard=kb))
+
+
+@dp.callback_query(F.data.regexp(r"^aigu_[tya]_\d+_\d+$"), MainAdmin())
+async def ai_report_open_user(call: types.CallbackQuery):
+    """مدیریت کاربر از لیست گزارش؛ دکمهٔ بازگشت به همان صفحهٔ گزارش AI برمی‌گردد."""
+    await call.answer()
+    _, scope, page, uid = call.data.split("_")
+    back = f"aig_{scope}_{page}"
+    _lv_origin[call.from_user.id] = (int(uid), back, time.time())
+    await _render_user_management(call, int(uid), back=back)
+
+
+# --- پاک‌سازی خودکار ---
+async def job_ai_purge(bot):
+    today = today_iran()
+    d_all = (today - timedelta(days=max(1, get_int("ai_keep_days")))).isoformat()
+    d_chat = (today - timedelta(days=max(1, get_int("ai_keep_chat_days")))).isoformat()
+    with SessionLocal() as s:
+        s.query(AiLog).filter(AiLog.kind == "chat", AiLog.day < d_chat).delete(synchronize_session=False)
+        s.query(AiLog).filter(AiLog.day < d_all, AiLog.status != "pending").delete(synchronize_session=False)
+        s.query(AiDaily).filter(AiDaily.day < (today - timedelta(days=730)).isoformat()).delete(synchronize_session=False)
+        s.commit()
+
+
+JOBS.append(("ai_purge", 4, 30, job_ai_purge))
+
+
 async def main():
     global BOT_USERNAME
+    install_error_log()
+    install_backup_watch()
     init_db()
+    try:
+        with SessionLocal() as _s:
+            _s.query(FsmSnapshot).filter(FsmSnapshot.updated_at < time.time() - 2 * 86400).delete()
+            _s.commit()
+    except Exception as e:  # noqa: BLE001
+        logging.warning("fsm snapshot purge failed: %s", e)
+    if not os.environ.get("REDIS_URL", "").strip():
+        logging.info("FSM: REDIS_URL ندارد؛ stateهای پرداخت در دیتابیس ذخیره می‌شوند (جان‌سالم‌به‌در از ری‌استارت).")
+    if not os.environ.get("BACKUP_KEY", "").strip():
+        logging.warning("BACKUP_KEY تنظیم نشده؛ بکاپ‌ها (شامل ساب‌لینک مشتری‌ها) رمز نمی‌شوند.")
     try:
         _stuck = recover_stuck_broadcasts()
         if _stuck:
@@ -15633,17 +26253,31 @@ async def main():
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
 
+    if ButtonStyleFallback is not None:
+        try:
+            bot.session.middleware(ButtonStyleFallback())
+        except Exception as e:  # noqa: BLE001
+            logging.warning("button style fallback not installed: %s", e)
+
+    if FaDigitsMiddleware is not None:
+        try:
+            bot.session.middleware(FaDigitsMiddleware())
+        except Exception as e:  # noqa: BLE001
+            logging.warning("fa digits middleware not installed: %s", e)
+
     # وب‌سرور اول بالا میاد تا Render پورت را ببیند، حتی اگر تلگرام کند باشد
     app = web.Application()
     app.router.add_get("/", health_check)
     app.router.add_post("/sms/{secret}", sms_webhook)
+    app.router.add_get("/app", webapp_page)
+    app.router.add_post("/app/api", webapp_api)
     set_growth_bot(bot)
     port = int(os.environ.get("PORT", 8080))
-    await run_web_server(app, port)
+    runner = await run_web_server(app, port)
 
     me = await with_retry(bot.get_me)
     BOT_USERNAME = me.username or ""
-    await with_retry(bot.delete_webhook, drop_pending_updates=True)
+    await with_retry(bot.delete_webhook, drop_pending_updates=False)
     try:
         await update_bot_commands(bot)
     except Exception as e:  # noqa: BLE001
@@ -15657,9 +26291,22 @@ async def main():
     ]
     logging.info("BUILD %s", BUILD_TAG)
     logging.info("Bot @%s is running; web server on port %s", BOT_USERNAME, port)
+    _stop = {"v": False}
+
+    def _on_signal():
+        # #17: خاموشی تمیز روی SIGTERM/SIGINT (دیپلوی Railway)
+        _stop["v"] = True
+        asyncio.ensure_future(dp.stop_polling())
+
+    try:
+        _loop = asyncio.get_running_loop()
+        for _sig in (signal.SIGTERM, signal.SIGINT):
+            _loop.add_signal_handler(_sig, _on_signal)
+    except (NotImplementedError, RuntimeError, ValueError):
+        pass
     try:
         # اگر polling به‌خاطر خطای شبکه/Conflict افتاد، کل برنامه کرش نکند
-        while True:
+        while not _stop["v"]:
             try:
                 await dp.start_polling(bot, handle_signals=False)
                 break
@@ -15669,10 +26316,15 @@ async def main():
     finally:
         for task in background:
             task.cancel()
+        await asyncio.gather(*background, return_exceptions=True)
+        try:
+            await runner.cleanup()
+        except Exception as _err:  # noqa: BLE001
+            logging.debug("silenced error in main (line 17373): %s", _err)
         try:
             await bot.session.close()
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as _err:  # noqa: BLE001
+            logging.debug("silenced error in main (line 17377): %s", _err)
 
 
 if __name__ == "__main__":
